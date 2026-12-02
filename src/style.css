@@ -1540,6 +1540,20 @@ body {
   border-color: #c4b5fd;
 }
 
+.status-select.status-laminaciya,
+.status-badge.status-laminaciya {
+  background-color: #f4e9df;
+  color: #4a2f18;
+  border-color: #d8bfa6;
+}
+
+.status-select.status-rezka,
+.status-badge.status-rezka {
+  background-color: #fae8ff;
+  color: #86198f;
+  border-color: #f0abfc;
+}
+
 .status-select.status-empty {
   background-color: #f1f5f9;
   color: #94a3b8;
