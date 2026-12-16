@@ -17,6 +17,8 @@ import type { ParsedTz } from './parseTz.ts';
 export interface PaperRow {
   qty: string;
   density: string;
+  /** Цветность ЭТОЙ бумаги («4+4», «1+0»): в одной заявке у разных материалов она разная. */
+  color: string;
 }
 
 /** Плотности/виды бумаги из ТЗ: по строке на каждый найденный вид. */
@@ -33,9 +35,9 @@ export function paperRowsFromTz(parsed: ParsedTz): PaperRow[] {
   for (const m of densityMatches) densitySet.add(m[1]);
 
   if (densitySet.size) {
-    return Array.from(densitySet).map((d) => ({ qty: '', density: d }));
+    return Array.from(densitySet).map((d) => ({ qty: '', density: d, color: '' }));
   }
 
   // Плотности не нашлись — хотя бы вид бумаги из строки «Бумага: ...»
-  return [{ qty: '', density: parsed.paper !== 'Не указана' ? parsed.paper : '' }];
+  return [{ qty: '', density: parsed.paper !== 'Не указана' ? parsed.paper : '', color: '' }];
 }

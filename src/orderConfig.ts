@@ -6,6 +6,8 @@
 
 export interface Order {
   rowNumber: number;
+  /** Лист Google Таблицы, на котором лежит заявка: «Печать_2026», «Печать_2027», … */
+  sheet?: string;
   orderNumber: string;
   client: string;
   created: string;
@@ -114,6 +116,19 @@ export function parseDeadlineMs(value: string): number {
 }
 
 export type DeadlineState = 'none' | 'future' | 'today' | 'overdue';
+
+/** Базовый лист заявок: используется, если листа с годом в таблице нет. */
+export const BASE_SHEET_TITLE = 'Печать_2026';
+
+/**
+ * Уникальный ключ заявки. Номер строки сам по себе НЕ уникален: заявки лежат на
+ * листах по годам («Печать_2026», «Печать_2027»), и строка 5 есть в каждом.
+ * Все локальные карты (разобранное ТЗ, черновики, редактор бумаги, выделение)
+ * ключуются этим значением, а в лист по-прежнему уходит rowNumber + sheet.
+ */
+export function orderId(order: { sheet?: string; rowNumber: number }): string {
+  return `${order.sheet || BASE_SHEET_TITLE}|${order.rowNumber}`;
+}
 
 /** Состояние срока: сегодня / просрочено / впереди / нет даты. */
 export function getDeadlineState(deadline: string): DeadlineState {

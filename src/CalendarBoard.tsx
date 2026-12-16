@@ -10,6 +10,7 @@ import {
   NO_STATUS_COLOR,
   ORDER_STATUSES,
   PRINTERS_CONFIG,
+  orderId,
   type Order,
 } from './orderConfig';
 import type { ParsedTz } from './parseTz';
@@ -28,7 +29,7 @@ import ModalShell from './Modal';
 
 interface CalendarBoardProps {
   orders: Order[];
-  parsedOrdersMap: Map<number, ParsedTz>;
+  parsedOrdersMap: Map<string, ParsedTz>;
   currentPrinter: string;
   onStatusChange: (order: Order, status: string) => void;
   onClaim: (order: Order, e: React.MouseEvent) => void;
@@ -324,7 +325,7 @@ export default function CalendarBoard({
                     <Fragment key={orderCardKey(order)}>
                       <OrderCard
                         order={order}
-                        parsed={parsedOrdersMap.get(order.rowNumber)}
+                        parsed={parsedOrdersMap.get(orderId(order))}
                         currentPrinter={currentPrinter}
                         statusWash
                         onOpen={(o) => setOpenOrder(o)}
@@ -377,7 +378,7 @@ export default function CalendarBoard({
       {openOrder && (
         <OrderTzModal
           order={openOrder}
-          parsed={parsedOrdersMap.get(openOrder.rowNumber)}
+          parsed={parsedOrdersMap.get(orderId(openOrder))}
           currentPrinter={currentPrinter}
           onClose={() => setOpenOrder(null)}
           onStatusChange={onStatusChange}

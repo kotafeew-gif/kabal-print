@@ -13,7 +13,12 @@ const execFileAsync = promisify(execFile);
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const SPREADSHEET_ID = '1TZkMbDMhx0XhK3Y-DOS4AgpbakmotaugXEPGKF_xLok';
-const SHEET_TITLE = 'Печать_2026';
+// Листы заявок: менеджерская программа раскладывает заявки по ГОДУ даты сдачи
+// («Печать_2026», «Печать_2027», …). Печатник читает ВСЕ такие листы сразу —
+// в декабре работают и по заказам на январь. Базовое имя нужно только как
+// фолбэк, когда листа с годом ещё нет.
+const BASE_SHEET_TITLE = 'Печать_2026';
+const YEAR_SHEET_RE = /^Печать_\d{4}$/;
 const KEY_PATH = app.isPackaged
   ? path.join(process.resourcesPath, 'google-key.json')
   : path.join(__dirname, '../credentials/google-key.json');
@@ -27,7 +32,10 @@ const DONE_COLOR = { red: 1, green: 1, blue: 0 }; // #ffff00
 // заявки, поэтому при переиспользовании строки под новый заказ старый статус
 // не «прилипает».
 const STATUS_SHEET_TITLE = '__PRINT_STATUS__';
-const STATUS_HEADERS = ['Строка', 'Заявка', 'Статус'];
+// Четвёртый столбец — лист заявки: номера строк в «Печать_2026» и «Печать_2027»
+// совпадают, и без листа статус строки 5 из одного года «прилипал» бы к другому.
+const STATUS_HEADERS = ['Строка', 'Заявка', 'Статус', 'Лист'];
+const STATUS_COLUMN_COUNT = STATUS_HEADERS.length;
 
 function sheetsClient() {
   const auth = new google.auth.GoogleAuth({ keyFile: KEY_PATH, scopes: ['https://www.googleapis.com/auth/spreadsheets'] });
@@ -61,102 +69,196 @@ async function paintRow(sheets, sheetId, rowNumber, color) {
   }
 }
 
+// ── Метаданные таблицы: один запрос на 10 минут, а не на каждый тик ──────────
+// Таблица опрашивается раз в 15 секунд. Пока на каждый тик уходило ТРИ запроса
+// (метаданные + значения + статусы), второй лист заявок удвоил бы нагрузку и
+// упёрся в лимит Google: у всех печатников один сервисный аккаунт, а чтений
+// разрешено 60 в минуту. Поэтому метаданные кэшируются, а все диапазоны
+// (оба листа заявок + служебный лист статусов) читаются ОДНИМ batchGet.
+const META_TTL_MS = 10 * 60 * 1000;
+let sheetsMetaCache = null; // { at: number, sheets: [{ title, sheetId, columnCount }] }
+
+async function getSheetsMeta(sheets, opts = {}) {
+  const now = Date.now();
+  if (!opts.force && sheetsMetaCache && now - sheetsMetaCache.at < META_TTL_MS) return sheetsMetaCache.sheets;
+  const meta = await sheets.spreadsheets.get({ spreadsheetId: SPREADSHEET_ID, includeGridData: false });
+  const list = (meta.data.sheets || []).map((item) => ({
+    title: String(item.properties?.title || ''),
+    sheetId: item.properties?.sheetId,
+    columnCount: item.properties?.gridProperties?.columnCount ?? 0,
+  }));
+  sheetsMetaCache = { at: now, sheets: list };
+  return list;
+}
+
+function forgetSheetsMeta() {
+  sheetsMetaCache = null;
+}
+
+/** Лист для записи по его названию: иначе понятная ошибка, а не молчаливый откат. */
+function resolveOrderSheet(list, sheetTitle) {
+  const title = String(sheetTitle || '').trim() || BASE_SHEET_TITLE;
+  const found = list.find((item) => item.title === title);
+  if (!found) throw new Error(`Лист «${title}» не найден в Google Таблице`);
+  return found;
+}
+
+/** Листы заявок по годам (Печать_2026, Печать_2027, …); пусто — базовый лист. */
+function orderSheetTitles(list) {
+  const titles = list.filter((item) => YEAR_SHEET_RE.test(item.title)).map((item) => item.title).sort();
+  if (!titles.length) titles.push(BASE_SHEET_TITLE);
+  return titles;
+}
+
 async function getOrders() {
   const sheets = sheetsClient();
-  const [meta, values, statusMap] = await Promise.all([
-    sheets.spreadsheets.get({ spreadsheetId: SPREADSHEET_ID, includeGridData: false }),
-    sheets.spreadsheets.values.get({ spreadsheetId: SPREADSHEET_ID, range: `'${SHEET_TITLE}'!A:Y` }),
-    readStatusMap(sheets),
-  ]);
-  const sheet = meta.data.sheets?.find((item) => item.properties?.title === SHEET_TITLE);
-  const grid = sheet?.properties?.sheetId;
-  const rows = values.data.values || [];
-  return rows.map((row, index) => {
-    const yValue = String(row[24] || '').trim();
-    const isCompleted = yValue === 'Готово';
-    let printerKey = PRINTER_NAME_TO_KEY[yValue] || '';
-    // В завершённых заявках в Y стоит «Готово» и имя печатника оттуда не достать,
-    // но буква печатника осталась в J — берём её, чтобы было видно, кто делал заявку
-    if (!printerKey && isCompleted) {
-      const jLetter = String(row[9] || '').trim();
-      if (PRINTERS[jLetter]) printerKey = jLetter;
-    }
-    const orderNumber = String(row[0] || '').trim();
-    // Статус принимаем только если он записан для этой же заявки — иначе строка
-    // уже переиспользована под новый заказ и статус устарел
-    const statusEntry = statusMap.get(index + 1);
-    const status = statusEntry && (!statusEntry.orderNumber || statusEntry.orderNumber === orderNumber)
-      ? statusEntry.status
-      : '';
-    return {
-      rowNumber: index + 1,
-      orderNumber,
-      client: String(row[1] || '').trim(),
-      created: String(row[2] || '').trim(),
-      deadline: String(row[3] || '').trim(),
-      tz: String(row[4] || '').trim(),
-      paperQuantity: String(row[5] || '').trim(),
-      paperType: String(row[6] || '').trim(),
-      colorMode: String(row[7] || '').trim(),
-      note: String(row[8] || '').trim(),
-      printer: printerKey,
-      manager: String(row[10] || '').trim(),
-      completed: isCompleted,
-      status,
-      sheetId: grid,
-    };
-  }).filter((order) => order.orderNumber && order.tz);
-}
 
-/** Лист со статусами может отсутствовать — тогда статусов ещё не выставляли. */
-async function ensureStatusSheet(sheets) {
-  const meta = await sheets.spreadsheets.get({ spreadsheetId: SPREADSHEET_ID, includeGridData: false });
-  if (meta.data.sheets?.some((item) => item.properties?.title === STATUS_SHEET_TITLE)) return;
-  await sheets.spreadsheets.batchUpdate({ spreadsheetId: SPREADSHEET_ID, requestBody: { requests: [
-    { addSheet: { properties: { title: STATUS_SHEET_TITLE, gridProperties: { rowCount: 1000, columnCount: 3 } } } },
-  ] } });
-  await sheets.spreadsheets.values.update({
-    spreadsheetId: SPREADSHEET_ID,
-    range: `'${STATUS_SHEET_TITLE}'!A1:C1`,
-    valueInputOption: 'RAW',
-    requestBody: { values: [STATUS_HEADERS] },
-  });
-}
+  const readAll = async (forceMeta) => {
+    const meta = await getSheetsMeta(sheets, { force: Boolean(forceMeta) });
+    const titles = orderSheetTitles(meta);
+    const hasStatusSheet = meta.some((item) => item.title === STATUS_SHEET_TITLE);
+    const ranges = titles.map((title) => `'${title}'!A:Y`);
+    if (hasStatusSheet) ranges.push(`'${STATUS_SHEET_TITLE}'!A2:D`);
+    const result = await sheets.spreadsheets.values.batchGet({ spreadsheetId: SPREADSHEET_ID, ranges });
+    return { meta, titles, hasStatusSheet, valueRanges: result.data.valueRanges || [] };
+  };
 
-/** Map<номер строки, { orderNumber, status }> */
-async function readStatusMap(sheets) {
-  const map = new Map();
+  let data;
   try {
-    const result = await sheets.spreadsheets.values.get({ spreadsheetId: SPREADSHEET_ID, range: `'${STATUS_SHEET_TITLE}'!A2:C` });
-    for (const row of result.data.values || []) {
-      const rowNumber = Number.parseInt(String(row[0] || '').trim(), 10);
-      const status = String(row[2] || '').trim();
-      if (!rowNumber || !status) continue;
-      map.set(rowNumber, { orderNumber: String(row[1] || '').trim(), status });
-    }
-  } catch {
-    // Листа ещё нет — статусов нет
+    data = await readAll(false);
+  } catch (error) {
+    // Лист могли переименовать или добавить прямо сейчас — кэш метаданных
+    // устарел, пробуем ещё раз со свежими метаданными.
+    forgetSheetsMeta();
+    data = await readAll(true);
+  }
+
+  const statusValues = data.hasStatusSheet
+    ? data.valueRanges[data.titles.length]?.values || []
+    : [];
+  const statusMap = parseStatusMap(statusValues);
+
+  const orders = [];
+  data.titles.forEach((title, sheetIndex) => {
+    const sheetId = data.meta.find((item) => item.title === title)?.sheetId;
+    const rows = data.valueRanges[sheetIndex]?.values || [];
+    rows.forEach((row, index) => {
+      const rowNumber = index + 1;
+      const orderNumber = String(row[0] || '').trim();
+      if (!orderNumber) return;
+      const yValue = String(row[24] || '').trim();
+      const isCompleted = yValue === 'Готово';
+      let printerKey = PRINTER_NAME_TO_KEY[yValue] || '';
+      // В завершённых заявках в Y стоит «Готово» и имя печатника оттуда не достать,
+      // но буква печатника осталась в J — берём её, чтобы было видно, кто делал заявку
+      if (!printerKey && isCompleted) {
+        const jLetter = String(row[9] || '').trim();
+        if (PRINTERS[jLetter]) printerKey = jLetter;
+      }
+      // Статус принимаем только если он записан для этой же заявки и ЭТОГО листа —
+      // иначе строка уже переиспользована под новый заказ и статус устарел
+      const statusEntry = statusMap.get(`${title}|${rowNumber}`);
+      const status = statusEntry && (!statusEntry.orderNumber || statusEntry.orderNumber === orderNumber)
+        ? statusEntry.status
+        : '';
+      orders.push({
+        rowNumber,
+        sheet: title,
+        orderNumber,
+        client: String(row[1] || '').trim(),
+        created: String(row[2] || '').trim(),
+        deadline: String(row[3] || '').trim(),
+        tz: String(row[4] || '').trim(),
+        paperQuantity: String(row[5] || '').trim(),
+        paperType: String(row[6] || '').trim(),
+        colorMode: String(row[7] || '').trim(),
+        note: String(row[8] || '').trim(),
+        printer: printerKey,
+        manager: String(row[10] || '').trim(),
+        completed: isCompleted,
+        status,
+        sheetId,
+      });
+    });
+  });
+  return orders.filter((order) => order.orderNumber && order.tz);
+}
+
+/**
+ * Лист со статусами может отсутствовать — тогда статусов ещё не выставляли.
+ * Старый лист знал только три столбца (Строка/Заявка/Статус), поэтому при
+ * первом же обращении сетка расширяется на «Лист»: без него статусы разных
+ * годов ссылались бы на одну и ту же строку.
+ */
+async function ensureStatusSheet(sheets) {
+  const meta = await getSheetsMeta(sheets);
+  const existing = meta.find((item) => item.title === STATUS_SHEET_TITLE);
+
+  if (!existing) {
+    await sheets.spreadsheets.batchUpdate({ spreadsheetId: SPREADSHEET_ID, requestBody: { requests: [
+      { addSheet: { properties: { title: STATUS_SHEET_TITLE, gridProperties: { rowCount: 1000, columnCount: STATUS_COLUMN_COUNT } } } },
+    ] } });
+    await sheets.spreadsheets.values.update({
+      spreadsheetId: SPREADSHEET_ID,
+      range: `'${STATUS_SHEET_TITLE}'!A1:D1`,
+      valueInputOption: 'RAW',
+      requestBody: { values: [STATUS_HEADERS] },
+    });
+    forgetSheetsMeta();
+    return;
+  }
+
+  if ((existing.columnCount || 0) < STATUS_COLUMN_COUNT) {
+    await sheets.spreadsheets.batchUpdate({ spreadsheetId: SPREADSHEET_ID, requestBody: { requests: [
+      { updateSheetProperties: { properties: { sheetId: existing.sheetId, gridProperties: { columnCount: STATUS_COLUMN_COUNT } }, fields: 'gridProperties.columnCount' } },
+    ] } });
+    await sheets.spreadsheets.values.update({
+      spreadsheetId: SPREADSHEET_ID,
+      range: `'${STATUS_SHEET_TITLE}'!D1`,
+      valueInputOption: 'RAW',
+      requestBody: { values: [['Лист']] },
+    });
+    forgetSheetsMeta();
+  }
+}
+
+/**
+ * Статусы из строк листа → Map<`лист|строка`, { orderNumber, status }>.
+ * Старые записи без четвёртого столбца относятся к базовому листу — они
+ * появились до разделения заявок по годам.
+ */
+function parseStatusMap(rows) {
+  const map = new Map();
+  for (const row of rows) {
+    const rowNumber = Number.parseInt(String(row[0] || '').trim(), 10);
+    const status = String(row[2] || '').trim();
+    if (!rowNumber || !status) continue;
+    const sheet = String(row[3] || '').trim() || BASE_SHEET_TITLE;
+    map.set(`${sheet}|${rowNumber}`, { orderNumber: String(row[1] || '').trim(), status });
   }
   return map;
 }
 
-async function setOrderStatus({ rowNumber, orderNumber, status }) {
+async function setOrderStatus({ rowNumber, orderNumber, status, sheet }) {
   const row = Number.parseInt(String(rowNumber || ''), 10);
   if (!row || row < 2) throw new Error('Неверный номер строки');
   const value = String(status || '').trim();
   const order = String(orderNumber || '').trim();
+  const sheetTitle = String(sheet || '').trim() || BASE_SHEET_TITLE;
   const sheets = sheetsClient();
   await ensureStatusSheet(sheets);
 
-  const existing = await sheets.spreadsheets.values.get({ spreadsheetId: SPREADSHEET_ID, range: `'${STATUS_SHEET_TITLE}'!A:C` });
+  const existing = await sheets.spreadsheets.values.get({ spreadsheetId: SPREADSHEET_ID, range: `'${STATUS_SHEET_TITLE}'!A:D` });
   const rows = existing.data.values || [];
-  const index = rows.findIndex((item, i) => i > 0 && Number.parseInt(String(item[0] || '').trim(), 10) === row);
-  const values = [[String(row), order, value]];
+  const index = rows.findIndex((item, i) => i > 0
+    && Number.parseInt(String(item[0] || '').trim(), 10) === row
+    && (String(item[3] || '').trim() || BASE_SHEET_TITLE) === sheetTitle);
+  const values = [[String(row), order, value, sheetTitle]];
 
   if (index === -1) {
     await sheets.spreadsheets.values.append({
       spreadsheetId: SPREADSHEET_ID,
-      range: `'${STATUS_SHEET_TITLE}'!A:C`,
+      range: `'${STATUS_SHEET_TITLE}'!A:D`,
       valueInputOption: 'RAW',
       insertDataOption: 'INSERT_ROWS',
       requestBody: { values },
@@ -164,7 +266,7 @@ async function setOrderStatus({ rowNumber, orderNumber, status }) {
   } else {
     await sheets.spreadsheets.values.update({
       spreadsheetId: SPREADSHEET_ID,
-      range: `'${STATUS_SHEET_TITLE}'!A${index + 1}:C${index + 1}`,
+      range: `'${STATUS_SHEET_TITLE}'!A${index + 1}:D${index + 1}`,
       valueInputOption: 'RAW',
       requestBody: { values },
     });
@@ -173,17 +275,20 @@ async function setOrderStatus({ rowNumber, orderNumber, status }) {
 }
 
 /** Сбрасывает статус строки (при отказе от заявки статус уже неактуален). */
-async function clearOrderStatus(sheets, rowNumber) {
+async function clearOrderStatus(sheets, sheetTitle, rowNumber) {
+  const title = String(sheetTitle || '').trim() || BASE_SHEET_TITLE;
   try {
-    const existing = await sheets.spreadsheets.values.get({ spreadsheetId: SPREADSHEET_ID, range: `'${STATUS_SHEET_TITLE}'!A:C` });
+    const existing = await sheets.spreadsheets.values.get({ spreadsheetId: SPREADSHEET_ID, range: `'${STATUS_SHEET_TITLE}'!A:D` });
     const rows = existing.data.values || [];
-    const index = rows.findIndex((item, i) => i > 0 && Number.parseInt(String(item[0] || '').trim(), 10) === rowNumber);
+    const index = rows.findIndex((item, i) => i > 0
+      && Number.parseInt(String(item[0] || '').trim(), 10) === rowNumber
+      && (String(item[3] || '').trim() || BASE_SHEET_TITLE) === title);
     if (index === -1) return;
     await sheets.spreadsheets.values.update({
       spreadsheetId: SPREADSHEET_ID,
-      range: `'${STATUS_SHEET_TITLE}'!A${index + 1}:C${index + 1}`,
+      range: `'${STATUS_SHEET_TITLE}'!A${index + 1}:D${index + 1}`,
       valueInputOption: 'RAW',
-      requestBody: { values: [['', '', '']] },
+      requestBody: { values: [['', '', '', '']] },
     });
   } catch {
     // листа нет — чистить нечего
@@ -195,8 +300,9 @@ async function clearOrderStatus(sheets, rowNumber) {
  * Возвращает { ok, error?, skipped } — вызывается и одиночным, и пакетным взятием,
  * чтобы правила проверки владельца были ровно одни.
  */
-async function claimRow(sheets, sheetId, rowNumber, printer, config) {
-  const current = await sheets.spreadsheets.values.get({ spreadsheetId: SPREADSHEET_ID, range: `'${SHEET_TITLE}'!Y${rowNumber}` });
+async function claimRow(sheets, sheet, rowNumber, printer, config) {
+  const sheetId = sheet.sheetId;
+  const current = await sheets.spreadsheets.values.get({ spreadsheetId: SPREADSHEET_ID, range: `'${sheet.title}'!Y${rowNumber}` });
   const ownerName = String(current.data.values?.[0]?.[0] || '').trim();
   if (ownerName === 'Готово') return { ok: false, error: 'Заявка уже завершена', skipped: [] };
   const ownerKey = PRINTER_NAME_TO_KEY[ownerName] || '';
@@ -213,16 +319,14 @@ async function claimRow(sheets, sheetId, rowNumber, printer, config) {
   return { ok: true, skipped };
 }
 
-async function claimOrder({ rowNumber, printer }) {
+async function claimOrder({ rowNumber, printer, sheet }) {
   const config = PRINTERS[printer];
   if (!config) throw new Error('Неизвестный печатник');
   const sheets = sheetsClient();
-  const meta = await sheets.spreadsheets.get({ spreadsheetId: SPREADSHEET_ID, includeGridData: false });
-  const sheet = meta.data.sheets?.find((item) => item.properties?.title === SHEET_TITLE);
-  const sheetId = sheet?.properties?.sheetId;
-  if (!sheetId && sheetId !== 0) throw new Error('Лист Печать_2026 не найден');
+  const meta = await getSheetsMeta(sheets);
+  const target = resolveOrderSheet(meta, sheet);
 
-  const result = await claimRow(sheets, sheetId, rowNumber, printer, config);
+  const result = await claimRow(sheets, target, rowNumber, printer, config);
   if (!result.ok) return { success: false, error: result.error };
   const warning = result.skipped.length
     ? `Заявка взята. Не удалось покрасить защищённые столбцы: ${result.skipped.join(', ')}`
@@ -234,34 +338,44 @@ async function claimOrder({ rowNumber, printer }) {
  * Пакетное взятие: у заказчика часто несколько заявок сразу. Мета листа и клиент
  * Sheets берутся один раз, строки обрабатываются по очереди; занятые/завершённые
  * не роняют весь пакет — они возвращаются в failed.
+ *
+ * Строки приходят парами «лист + номер строки»: выделить можно заявки из разных
+ * годов (в декабре работают и по 2026, и по 2027), а номер строки в разных листах
+ * совпадает. Старый формат { rowNumbers } поддерживается — это базовый лист.
  */
-async function claimOrders({ rowNumbers, printer }) {
+async function claimOrders({ targets, rowNumbers, printer }) {
   const config = PRINTERS[printer];
   if (!config) throw new Error('Неизвестный печатник');
-  const rows = (Array.isArray(rowNumbers) ? rowNumbers : [])
-    .map((value) => Number.parseInt(String(value ?? ''), 10))
-    .filter((value) => Number.isFinite(value) && value >= 2);
+
+  const source = Array.isArray(targets)
+    ? targets
+    : (Array.isArray(rowNumbers) ? rowNumbers : []).map((value) => ({ rowNumber: value }));
+  const rows = source
+    .map((item) => ({
+      rowNumber: Number.parseInt(String(item?.rowNumber ?? ''), 10),
+      sheet: String(item?.sheet || '').trim() || BASE_SHEET_TITLE,
+    }))
+    .filter((item) => Number.isFinite(item.rowNumber) && item.rowNumber >= 2);
   if (!rows.length) return { success: false, error: 'Не выбрано ни одной заявки' };
 
   const sheets = sheetsClient();
-  const meta = await sheets.spreadsheets.get({ spreadsheetId: SPREADSHEET_ID, includeGridData: false });
-  const sheetId = meta.data.sheets?.find((item) => item.properties?.title === SHEET_TITLE)?.properties?.sheetId;
-  if (!sheetId && sheetId !== 0) throw new Error('Лист Печать_2026 не найден');
+  const meta = await getSheetsMeta(sheets);
 
   const claimed = [];
   const failed = [];
   const skippedCols = [];
-  for (const rowNumber of rows) {
+  for (const target of rows) {
     try {
-      const result = await claimRow(sheets, sheetId, rowNumber, printer, config);
+      const sheet = resolveOrderSheet(meta, target.sheet);
+      const result = await claimRow(sheets, sheet, target.rowNumber, printer, config);
       if (!result.ok) {
-        failed.push({ rowNumber, error: result.error });
+        failed.push({ rowNumber: target.rowNumber, sheet: target.sheet, error: result.error });
         continue;
       }
-      claimed.push(rowNumber);
-      if (result.skipped.length) skippedCols.push(`${rowNumber}: ${result.skipped.join(', ')}`);
+      claimed.push({ rowNumber: target.rowNumber, sheet: target.sheet });
+      if (result.skipped.length) skippedCols.push(`${target.sheet}, строка ${target.rowNumber}: ${result.skipped.join(', ')}`);
     } catch (error) {
-      failed.push({ rowNumber, error: error.message });
+      failed.push({ rowNumber: target.rowNumber, sheet: target.sheet, error: error.message });
     }
   }
 
@@ -271,11 +385,12 @@ async function claimOrders({ rowNumbers, printer }) {
   return { success: true, claimed, failed, warning };
 }
 
-async function completeOrder({ rowNumber, paperQty, paperDensity, colorMode, postpress }) {
+async function completeOrder({ rowNumber, sheet, paperQty, paperDensity, colorMode, postpress }) {
   const sheets = sheetsClient();
-  const meta = await sheets.spreadsheets.get({ spreadsheetId: SPREADSHEET_ID, includeGridData: false });
-  const sheetId = meta.data.sheets?.find((item) => item.properties?.title === SHEET_TITLE)?.properties?.sheetId;
-  if (!sheetId) throw new Error('Лист Печать_2026 не найден');
+  const meta = await getSheetsMeta(sheets);
+  const target = resolveOrderSheet(meta, sheet);
+  const sheetId = target.sheetId;
+  if (!sheetId && sheetId !== 0) throw new Error(`Лист «${target.title}» не найден в Google Таблице`);
 
   // F=5 кол-во листов, G=6 плотность/тип бумаги, H=7 цветность, I=8 послепечатные работы.
   // Пустые значения не пишем — чтобы не затереть уже заполненные ячейки.
@@ -311,30 +426,33 @@ async function completeOrder({ rowNumber, paperQty, paperDensity, colorMode, pos
   return { success: true, warning };
 }
 
-// Запись использованной бумаги (F = кол-во листов, G = плотность/тип) без
-// завершения заявки. Печатник фиксирует расход бумаги прямо из карточки, не
-// дожидаясь окна завершения. Статус (Y), печатник (J) и заливка строки НЕ меняются.
-// Несколько видов бумаги — несколько строк, склеенных переводом строки, как в
-// completeOrder: массивы qty/density идут параллельно по строкам.
-async function savePaperQty({ rowNumber, paperQty, paperDensity }) {
+// Запись использованной бумаги (F = кол-во листов, G = плотность/тип,
+// H = цветность) без завершения заявки. Печатник фиксирует расход бумаги прямо
+// из карточки, не дожидаясь окна завершения. Статус (Y), печатник (J) и заливка
+// строки НЕ меняются. Несколько видов бумаги — несколько строк, склеенных
+// переводом строки, как в completeOrder: массивы qty/density/color идут
+// параллельно по строкам, поэтому у каждой бумаги своя цветность.
+async function savePaperQty({ rowNumber, sheet, paperQty, paperDensity, paperColor }) {
   // Валидация ДО sheetsClient() — чтобы проба падала до обращения к Sheets
   const row = Number(rowNumber);
   if (!Number.isInteger(row) || row < 2) throw new Error('Некорректный номер строки');
   const qty = String(paperQty ?? '');
   const density = String(paperDensity ?? '');
-  if (!qty.trim() && !density.trim()) throw new Error('Укажите количество бумаги');
+  const color = String(paperColor ?? '');
+  if (!qty.trim() && !density.trim() && !color.trim()) throw new Error('Укажите количество бумаги');
 
   const sheets = sheetsClient();
-  const meta = await sheets.spreadsheets.get({ spreadsheetId: SPREADSHEET_ID, includeGridData: false });
-  const sheetId = meta.data.sheets?.find((item) => item.properties?.title === SHEET_TITLE)?.properties?.sheetId;
-  if (!sheetId) throw new Error('Лист Печать_2026 не найден');
+  const meta = await getSheetsMeta(sheets);
+  const target = resolveOrderSheet(meta, sheet);
+  const sheetId = target.sheetId;
 
-  // F = 5 «Кол-во листов бумаги», G = 6 «Плотность / тип бумаги».
-  // Обе ячейки перезаписываются тем, что в редакторе карточки: пустая строка —
-  // это намеренная очистка значения печатником, а не «нет данных» (как при завершении).
+  // F = 5 «Кол-во листов бумаги», G = 6 «Плотность / тип бумаги», H = 7 «Цветность».
+  // Ячейки перезаписываются тем, что в редакторе карточки: пустая строка — это
+  // намеренная очистка значения печатником, а не «нет данных» (как при завершении).
   const cells = [
     { col: 5, value: qty },
     { col: 6, value: density },
+    { col: 7, value: color },
   ];
 
   await sheets.spreadsheets.batchUpdate({
@@ -352,11 +470,12 @@ async function savePaperQty({ rowNumber, paperQty, paperDensity }) {
   return { success: true };
 }
 
-async function unclaimOrder({ rowNumber }) {
+async function unclaimOrder({ rowNumber, sheet }) {
   const sheets = sheetsClient();
-  const meta = await sheets.spreadsheets.get({ spreadsheetId: SPREADSHEET_ID, includeGridData: false });
-  const sheetId = meta.data.sheets?.find((item) => item.properties?.title === SHEET_TITLE)?.properties?.sheetId;
-  if (!sheetId) throw new Error('Лист Печать_2026 не найден');
+  const meta = await getSheetsMeta(sheets);
+  const target = resolveOrderSheet(meta, sheet);
+  const sheetId = target.sheetId;
+  if (!sheetId && sheetId !== 0) throw new Error(`Лист «${target.title}» не найден в Google Таблице`);
   const WHITE = { red: 1, green: 1, blue: 1 };
   // Critical: clear J and reset Y
   await sheets.spreadsheets.batchUpdate({ spreadsheetId: SPREADSHEET_ID, requestBody: { requests: [
@@ -367,7 +486,7 @@ async function unclaimOrder({ rowNumber }) {
   // Clear row A-K background; protected columns are skipped
   await paintRow(sheets, sheetId, rowNumber, WHITE);
   // Заявка вернулась в свободные — статус производства больше не актуален
-  await clearOrderStatus(sheets, rowNumber);
+  await clearOrderStatus(sheets, target.title, rowNumber);
   return { success: true };
 }
 

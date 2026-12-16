@@ -27,7 +27,7 @@ import {
 import './style.css';
 import { TAG_BY_ID, TAGS_BY_CATEGORY, CATEGORY_LABELS, CATEGORY_ORDER, PRODUCT_TYPES, type TagCategory } from './dictionaries';
 import { parseTz, type ParsedTz } from './parseTz';
-import { paperRowsFromTz } from './paperRows';
+import { paperRowsFromTz, type PaperRow } from './paperRows';
 import { mathHint, normalizeMathField } from './mathEval';
 import CutCalculator from './CutCalculator';
 import PaperCutCalculator from './PaperCutCalculator';
@@ -42,6 +42,8 @@ import {
   hexToRgba,
   parseDeadlineMs,
   getDeadlineState,
+  orderId,
+  BASE_SHEET_TITLE,
   type Order,
 } from './orderConfig';
 import KanbanBoard from './KanbanBoard';
@@ -55,22 +57,24 @@ declare global {
   interface Window {
     kabalAPI?: {
       loadOrders: () => Promise<{ success: boolean; orders?: Order[]; error?: string }>;
-      claimOrder: (data: { rowNumber: number; printer: string }) => Promise<{ success: boolean; error?: string; warning?: string }>;
+      claimOrder: (data: { rowNumber: number; sheet?: string; printer: string }) => Promise<{ success: boolean; error?: string; warning?: string }>;
       claimOrders?: (data: {
-        rowNumbers: number[];
+        /** Заявки выделяются и из разных листов: строка 5 есть в каждом году */
+        targets: Array<{ rowNumber: number; sheet?: string }>;
         printer: string;
       }) => Promise<{
         success: boolean;
         error?: string;
         warning?: string;
-        claimed?: number[];
-        failed?: Array<{ rowNumber: number; error: string }>;
+        claimed?: Array<{ rowNumber: number; sheet?: string }>;
+        failed?: Array<{ rowNumber: number; sheet?: string; error: string }>;
       }>;
-      unclaimOrder?: (data: { rowNumber: number }) => Promise<{ success: boolean; error?: string; warning?: string }>;
-      savePaperQty?: (data: { rowNumber: number; paperQty?: string; paperDensity?: string }) => Promise<{ success: boolean; error?: string }>;
-      setOrderStatus?: (data: { rowNumber: number; orderNumber: string; status: string }) => Promise<{ success: boolean; error?: string }>;
+      unclaimOrder?: (data: { rowNumber: number; sheet?: string }) => Promise<{ success: boolean; error?: string; warning?: string }>;
+      savePaperQty?: (data: { rowNumber: number; sheet?: string; paperQty?: string; paperDensity?: string; paperColor?: string }) => Promise<{ success: boolean; error?: string }>;
+      setOrderStatus?: (data: { rowNumber: number; sheet?: string; orderNumber: string; status: string }) => Promise<{ success: boolean; error?: string }>;
       completeOrder: (data: {
         rowNumber: number;
+        sheet?: string;
         paperQty?: string;
         paperDensity?: string;
         colorMode?: string;
@@ -243,6 +247,26 @@ const INITIAL_MOCK_ORDERS: Order[] = [
     manager: 'Дмитрий',
     completed: false,
   },
+  {
+    // Заявка на листе СЛЕДУЮЩЕГО года и с тем же номером строки (2), что у первой
+    // заявки: так в веб-режиме видно, что карточки, редактор бумаги и выделение
+    // не склеиваются между листами. В таблице такие заявки уже появляются.
+    rowNumber: 2,
+    sheet: 'Печать_2027',
+    orderNumber: '3',
+    client: 'ООО "Январь-Медиа"',
+    created: '16.12.2026 09:10',
+    deadline: '15.01.2027 12:00',
+    tz: 'Каталог А4, 8 страниц на скрепке\nТираж: 500 экз.\nБумага: обложка 250г мелованная глянец, блок 130г мелованная матовая\nЛаминация: обложка глянцевая 1+0 32 мкм',
+    paperQuantity: '',
+    paperType: '',
+    colorMode: '',
+    note: '',
+    status: 'Монтаж',
+    printer: '',
+    manager: 'Елена',
+    completed: false,
+  },
 ];
 
 let localMockOrders = [...INITIAL_MOCK_ORDERS];
@@ -313,14 +337,14 @@ export default function App() {
 
   // Форма завершения заявки (F/G/H/I)
   const [completeTarget, setCompleteTarget] = useState<Order | null>(null);
-  const [completePapers, setCompletePapers] = useState<Array<{ qty: string; density: string }>>([{ qty: '', density: '' }]);
-  const [completeColor, setCompleteColor] = useState('');
+  const [completePapers, setCompletePapers] = useState<PaperRow[]>([{ qty: '', density: '', color: '' }]);
   const [completePostpress, setCompletePostpress] = useState('');
   const [isCompleting, setIsCompleting] = useState(false);
 
-  // Бумага в карточке заявки: строки { qty, density }, как в окне завершения —
-  // несколько видов бумаги = несколько строк. Ключ — номер строки листа.
-  const [paperRowsByOrder, setPaperRowsByOrder] = useState<Record<number, Array<{ qty: string; density: string }>>>({});
+  // Бумага в карточке заявки: строки { qty, density, color }, как в окне завершения —
+  // несколько видов бумаги = несколько строк. Ключ — orderId (лист + номер строки):
+  // строка 5 существует и в «Печать_2026», и в «Печать_2027».
+  const [paperRowsByOrder, setPaperRowsByOrder] = useState<Record<string, PaperRow[]>>({});
 
   // Окно «Раскрой»: калькулятор раскроя бумаги (paper-calc-pro).
   const [cutTarget, setCutTarget] = useState<Order | null>(null);
@@ -330,17 +354,29 @@ export default function App() {
 
   // Черновик формы завершения: если закрыть окно, не завершив заявку, введённое
   // сохранится в localStorage именно для этой заявки (ключ — номер строки листа).
-  const completeDraftKey = (rowNumber: number) => `kabal-complete-draft-${rowNumber}`;
+  const completeDraftKey = (order: Order) => `kabal-complete-draft-${orderId(order)}`;
+  // Черновики, сохранённые до разделения заявок по годам, лежали под ключом
+  // «kabal-complete-draft-<строка>» — читаем их как черновик базового листа.
+  const legacyDraftKey = (order: Order) => `kabal-complete-draft-${order.rowNumber}`;
 
-  const loadCompleteDraft = (rowNumber: number): { papers: Array<{ qty: string; density: string }> | null; color: string; postpress: string } | null => {
+  const loadCompleteDraft = (order: Order): { papers: PaperRow[] | null; postpress: string } | null => {
     try {
-      const raw = localStorage.getItem(completeDraftKey(rowNumber));
+      const raw = localStorage.getItem(completeDraftKey(order))
+        ?? (order.sheet ? null : localStorage.getItem(legacyDraftKey(order)));
       if (!raw) return null;
       const parsed = JSON.parse(raw);
       if (!parsed || typeof parsed !== 'object') return null;
+      const papers = Array.isArray(parsed.papers) && parsed.papers.length
+        ? (parsed.papers as Array<{ qty?: string; density?: string; color?: string }>).map((row, index) => ({
+            qty: String(row?.qty ?? ''),
+            density: String(row?.density ?? ''),
+            // В старом черновике цветность была одна на всю заявку — она
+            // относилась к первой строке бумаги.
+            color: String(row?.color ?? (index === 0 ? parsed.color ?? '' : '')),
+          }))
+        : null;
       return {
-        papers: Array.isArray(parsed.papers) && parsed.papers.length ? (parsed.papers as Array<{ qty: string; density: string }>) : null,
-        color: typeof parsed.color === 'string' ? parsed.color : '',
+        papers,
         postpress: typeof parsed.postpress === 'string' ? parsed.postpress : '',
       };
     } catch {
@@ -348,9 +384,10 @@ export default function App() {
     }
   };
 
-  const clearCompleteDraft = (rowNumber: number) => {
+  const clearCompleteDraft = (order: Order) => {
     try {
-      localStorage.removeItem(completeDraftKey(rowNumber));
+      localStorage.removeItem(completeDraftKey(order));
+      localStorage.removeItem(legacyDraftKey(order));
     } catch {}
   };
 
@@ -362,16 +399,16 @@ export default function App() {
     if (!completeTarget) return;
     try {
       localStorage.setItem(
-        completeDraftKey(completeTarget.rowNumber),
-        JSON.stringify({ papers: completePapers, color: completeColor, postpress: completePostpress }),
+        completeDraftKey(completeTarget),
+        JSON.stringify({ papers: completePapers, postpress: completePostpress }),
       );
     } catch {}
     setPaperRowsByOrder((prev) => ({
       ...prev,
-      [completeTarget.rowNumber]: completePapers.map((p) => ({ ...p })),
+      [orderId(completeTarget)]: completePapers.map((p) => ({ ...p })),
     }));
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [completePapers, completeColor, completePostpress, completeTarget]);
+  }, [completePapers, completePostpress, completeTarget]);
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
   const [isElectron, setIsElectron] = useState(false);
@@ -506,7 +543,7 @@ export default function App() {
       mutationDepthRef.current += 1;
       mutationTickRef.current += 1;
       try {
-        const result = await window.kabalAPI.claimOrder({ rowNumber: order.rowNumber, printer });
+        const result = await window.kabalAPI.claimOrder({ rowNumber: order.rowNumber, sheet: order.sheet, printer });
         if (!result.success) {
           setError(result.error || 'Не удалось взять заявку');
           return;
@@ -517,39 +554,38 @@ export default function App() {
         mutationDepthRef.current -= 1;
       }
     } else {
-      const current = localMockOrders.find((o) => o.rowNumber === order.rowNumber);
+      const current = localMockOrders.find((o) => orderId(o) === orderId(order));
       if (current && current.printer && current.printer !== printer) {
         setError(`Заявка уже взята печатником: ${PRINTERS_CONFIG[current.printer]?.label || current.printer}`);
         return;
       }
-      localMockOrders = localMockOrders.map((o) => (o.rowNumber === order.rowNumber ? { ...o, printer } : o));
+      localMockOrders = localMockOrders.map((o) => (orderId(o) === orderId(order) ? { ...o, printer } : o));
       setOrders([...localMockOrders]);
     }
   }
 
   // ── Пакетное взятие: выделение нескольких заявок сразу ──────────────────────
-  const toggleRowSelection = (rowNumber: number) => {
-    setSelectedRows((prev) =>
-      prev.includes(rowNumber) ? prev.filter((r) => r !== rowNumber) : [...prev, rowNumber],
-    );
+  const toggleRowSelection = (order: Order) => {
+    const id = orderId(order);
+    setSelectedRows((prev) => (prev.includes(id) ? prev.filter((r) => r !== id) : [...prev, id]));
   };
 
   /** Выделить все свободные заявки одного заказчика (частый случай: несколько видов продукции) */
   const selectClientOrders = (client: string) => {
     const rows = orders
       .filter((o) => !o.completed && !o.printer && o.client === client)
-      .map((o) => o.rowNumber);
+      .map((o) => orderId(o));
     if (!rows.length) return;
     setSelectedRows((prev) => Array.from(new Set([...prev, ...rows])));
   };
 
-  async function handleClaimMany(rows: number[]) {
+  async function handleClaimMany(rows: string[]) {
     if (!printer) {
       setError('Сначала выберите себя (печатника) в верхнем меню');
       return;
     }
     // Берём только свободные заявки из текущего списка: занятые и готовые пропускаем
-    const targets = orders.filter((o) => rows.includes(o.rowNumber) && !o.completed && !o.printer);
+    const targets = orders.filter((o) => rows.includes(orderId(o)) && !o.completed && !o.printer);
     if (!targets.length) {
       setError('Среди выбранных нет свободных заявок');
       setSelectedRows([]);
@@ -564,7 +600,7 @@ export default function App() {
     try {
       if (window.kabalAPI?.claimOrders) {
         const result = await window.kabalAPI.claimOrders({
-          rowNumbers: targets.map((o) => o.rowNumber),
+          targets: targets.map((o) => ({ rowNumber: o.rowNumber, sheet: o.sheet })),
           printer,
         });
         if (!result.success) {
@@ -575,8 +611,8 @@ export default function App() {
         const claimedCount = result.claimed?.length || 0;
         if (failed.length) {
           const details = failed.map((f) => {
-            const order = orders.find((o) => o.rowNumber === f.rowNumber);
-            return `${order ? `№ ${order.orderNumber}` : `строка ${f.rowNumber}`} — ${f.error}`;
+            const order = orders.find((o) => o.rowNumber === f.rowNumber && (o.sheet || '') === (f.sheet || ''));
+            return `${order ? `№ ${order.orderNumber}` : `строка ${f.rowNumber}${f.sheet ? ` (${f.sheet.replace('Печать_', '')})` : ''}`} — ${f.error}`;
           });
           setError(`Взято: ${claimedCount}. Не удалось взять: ${details.join('; ')}`);
         }
@@ -589,7 +625,7 @@ export default function App() {
         await load({ force: true });
       } else {
         localMockOrders = localMockOrders.map((o) =>
-          targets.some((t) => t.rowNumber === o.rowNumber) ? { ...o, printer } : o,
+          targets.some((t) => orderId(t) === orderId(o)) ? { ...o, printer } : o,
         );
         setOrders([...localMockOrders]);
         setSelectedRows([]);
@@ -614,11 +650,12 @@ export default function App() {
     mutationDepthRef.current += 1;
     mutationTickRef.current += 1;
     try {
-      setOrders((prev) => prev.map((o) => (o.rowNumber === order.rowNumber ? { ...o, status } : o)));
+      setOrders((prev) => prev.map((o) => (orderId(o) === orderId(order) ? { ...o, status } : o)));
 
       if (window.kabalAPI?.setOrderStatus) {
         const result = await window.kabalAPI.setOrderStatus({
           rowNumber: order.rowNumber,
+          sheet: order.sheet,
           orderNumber: order.orderNumber,
           status,
         });
@@ -627,7 +664,7 @@ export default function App() {
           await load({ force: true });
         }
       } else {
-        localMockOrders = localMockOrders.map((o) => (o.rowNumber === order.rowNumber ? { ...o, status } : o));
+        localMockOrders = localMockOrders.map((o) => (orderId(o) === orderId(order) ? { ...o, status } : o));
         setOrders([...localMockOrders]);
       }
     } finally {
@@ -644,7 +681,7 @@ export default function App() {
       mutationDepthRef.current += 1;
       mutationTickRef.current += 1;
       try {
-        const result = await window.kabalAPI.unclaimOrder({ rowNumber: order.rowNumber });
+        const result = await window.kabalAPI.unclaimOrder({ rowNumber: order.rowNumber, sheet: order.sheet });
         if (!result.success) {
           setError(result.error || 'Не удалось освободить заявку');
           return;
@@ -655,7 +692,7 @@ export default function App() {
         mutationDepthRef.current -= 1;
       }
     } else {
-      localMockOrders = localMockOrders.map((o) => (o.rowNumber === order.rowNumber ? { ...o, printer: '' } : o));
+      localMockOrders = localMockOrders.map((o) => (orderId(o) === orderId(order) ? { ...o, printer: '' } : o));
       setOrders([...localMockOrders]);
     }
   }
@@ -679,7 +716,7 @@ export default function App() {
   const openCompleteForm = (order: Order, e?: React.MouseEvent) => {
     if (e) e.stopPropagation();
 
-    const parsed = parsedOrdersMap.get(order.rowNumber) || parseTz(order.tz);
+    const parsed = parsedOrdersMap.get(orderId(order)) || parseTz(order.tz);
     // Бумага: приоритет тому, что печатник уже записал — в карточке заявки
     // (локальные строки) или ранее сохранённому в F/G. Только если там пусто —
     // подтягиваем виды бумаги из ТЗ. getPaperRows учитывает оба случая.
@@ -689,10 +726,9 @@ export default function App() {
     // в localStorage лежит черновик. Он НЕ должен перебивать бумагу, введённую
     // в карточке: карточка — свежие данные (печатник пишет расход на монтажах).
     // Поэтому строки сливаются: непустое значение из карточки, иначе из черновика.
-    const draft = loadCompleteDraft(order.rowNumber);
+    const draft = loadCompleteDraft(order);
     if (draft) {
       setCompletePapers(mergePaperRows(cardRows, draft.papers));
-      setCompleteColor(draft.color);
       setCompletePostpress(draft.postpress);
       setCompleteTarget(order);
       setError('');
@@ -701,8 +737,6 @@ export default function App() {
     }
 
     setCompletePapers(cardRows);
-
-    setCompleteColor(parsed.color || order.colorMode || '');
 
     const opLabels = parsed.tags
       .map((id) => TAG_BY_ID[id])
@@ -728,10 +762,16 @@ export default function App() {
     if (!completeTarget) return;
     // Выражения в полях бумаги («155+53») считаем до записи («208»)
     const papers = completePapers
-      .filter((p) => p.qty.trim() || p.density.trim())
-      .map((p) => ({ qty: normalizeMathField(p.qty), density: normalizeMathField(p.density) }));
+      .filter((p) => p.qty.trim() || p.density.trim() || p.color.trim())
+      .map((p) => ({
+        qty: normalizeMathField(p.qty),
+        density: normalizeMathField(p.density),
+        color: p.color.trim(),
+      }));
     const paperQty = papers.map((p) => p.qty.trim()).filter(Boolean).join('\n');
     const paperDensity = papers.map((p) => p.density.trim()).filter(Boolean).join('\n');
+    // Цветность — построчно, как F и G: у разных бумаг она разная (4+4 и 1+0).
+    const paperColor = papers.map((p) => p.color).filter(Boolean).join('\n');
 
     setIsCompleting(true);
     mutationDepthRef.current += 1;
@@ -740,9 +780,10 @@ export default function App() {
       if (window.kabalAPI) {
         const result = await window.kabalAPI.completeOrder({
           rowNumber: completeTarget.rowNumber,
+          sheet: completeTarget.sheet,
           paperQty,
           paperDensity,
-          colorMode: completeColor.trim(),
+          colorMode: paperColor,
           postpress: completePostpress.trim(),
         });
         if (!result.success) {
@@ -753,14 +794,14 @@ export default function App() {
         if (result.warning) setNotice(result.warning);
       } else {
         localMockOrders = localMockOrders.map((o) =>
-          o.rowNumber === completeTarget.rowNumber
-            ? { ...o, completed: true, paperQuantity: paperQty, paperType: paperDensity, colorMode: completeColor, note: completePostpress }
+          orderId(o) === orderId(completeTarget)
+            ? { ...o, completed: true, paperQuantity: paperQty, paperType: paperDensity, colorMode: paperColor, note: completePostpress }
             : o,
         );
         setOrders([...localMockOrders]);
       }
       closeCompleteForm();
-      clearCompleteDraft(completeTarget.rowNumber);
+      clearCompleteDraft(completeTarget);
       await load({ force: true });
     } catch (err: any) {
       setError(err.message || 'Ошибка завершения заявки');
@@ -770,19 +811,25 @@ export default function App() {
     }
   }
 
-  // Сохранение «Бумаги» из карточки: несколько строк { qty, density } → F и G.
+  // Сохранение «Бумаги» из карточки: строки { qty, density, color } → F, G и H.
   // Печатник пишет расход бумаги на этапе монтажей, не дожидаясь окна завершения.
-  async function savePaperQty(rowNumber: number, rows: Array<{ qty: string; density: string }>) {
+  async function savePaperQty(target: Order, rows: PaperRow[]) {
     // Выражения («155+53») считаем до записи («208») — в листе должны лежать
     // числа, а не арифметика. normalizeMathField оставляет обычный текст как есть.
-    rows = rows.map((r) => ({ qty: normalizeMathField(r.qty), density: normalizeMathField(r.density) }));
+    // Цветность («4+4») арифметикой НЕ считать — normalizeMathField её не трогает.
+    rows = rows.map((r) => ({
+      qty: normalizeMathField(r.qty),
+      density: normalizeMathField(r.density),
+      color: r.color.trim(),
+    }));
     // Строки без данных отбрасываются, остальное склеивается переводом строки —
     // ровно как в completeOrder (F: «100 листов SRA3\n50 листов SRA3»).
-    const filled = rows.filter((r) => r.qty.trim() || r.density.trim());
+    const filled = rows.filter((r) => r.qty.trim() || r.density.trim() || r.color.trim());
     const paperQty = filled.map((r) => r.qty.trim()).filter(Boolean).join('\n');
     const paperDensity = filled.map((r) => r.density.trim()).filter(Boolean).join('\n');
-    const order = orders.find((o) => o.rowNumber === rowNumber);
-    if (order && order.paperQuantity === paperQty && order.paperType === paperDensity) return;
+    const paperColor = filled.map((r) => r.color).filter(Boolean).join('\n');
+    const order = orders.find((o) => orderId(o) === orderId(target));
+    if (order && order.paperQuantity === paperQty && order.paperType === paperDensity && order.colorMode === paperColor) return;
 
     setError('');
     setNotice('');
@@ -790,14 +837,22 @@ export default function App() {
       mutationDepthRef.current += 1;
       mutationTickRef.current += 1;
       if (window.kabalAPI?.savePaperQty) {
-        const result = await window.kabalAPI.savePaperQty({ rowNumber, paperQty, paperDensity });
+        const result = await window.kabalAPI.savePaperQty({
+          rowNumber: target.rowNumber,
+          sheet: target.sheet,
+          paperQty,
+          paperDensity,
+          paperColor,
+        });
         if (!result.success) {
           setError(result.error || 'Не удалось сохранить бумагу');
           return;
         }
       } else {
         localMockOrders = localMockOrders.map((o) =>
-          o.rowNumber === rowNumber ? { ...o, paperQuantity: paperQty, paperType: paperDensity } : o,
+          orderId(o) === orderId(target)
+            ? { ...o, paperQuantity: paperQty, paperType: paperDensity, colorMode: paperColor }
+            : o,
         );
         setOrders([...localMockOrders]);
         return;
@@ -805,7 +860,9 @@ export default function App() {
       // Обновить в списке сразу, не дожидаясь 15-секундного опроса.
       // Уведомление не показываем: бумагу пишут по ходу работы, баннер только мешает.
       setOrders((prev) =>
-        prev.map((o) => (o.rowNumber === rowNumber ? { ...o, paperQuantity: paperQty, paperType: paperDensity } : o)),
+        prev.map((o) => (orderId(o) === orderId(target)
+          ? { ...o, paperQuantity: paperQty, paperType: paperDensity, colorMode: paperColor }
+          : o)),
       );
     } catch (err: any) {
       setError(err.message || 'Ошибка сохранения бумаги');
@@ -814,82 +871,99 @@ export default function App() {
     }
   }
 
-  // Строки бумаги для карточки заявки: из F (кол-во) и G (плотность) по строкам.
-  // Если в листе ещё не записано — предзаполняем из ТЗ (paperRowsFromTz):
+  // Строки бумаги для карточки заявки: из F (кол-во), G (плотность) и H (цветность)
+  // по строкам. Если в листе ещё не записано — предзаполняем из ТЗ (paperRowsFromTz):
   // несколько видов бумаги = несколько строк, как окно завершения это делает.
-  function rowsFromOrder(order?: Order): Array<{ qty: string; density: string }> {
-    if (!order) return [{ qty: '', density: '' }];
+  function rowsFromOrder(order?: Order): PaperRow[] {
+    if (!order) return [{ qty: '', density: '', color: '' }];
     const qtyLines = (order.paperQuantity || '').split('\n').map((s) => s.trim());
     const denLines = (order.paperType || '').split('\n').map((s) => s.trim());
-    const count = Math.max(qtyLines.length, denLines.length, 1);
-    const rows = Array.from({ length: count }, (_, i) => ({ qty: qtyLines[i] || '', density: denLines[i] || '' }));
+    const colorLines = (order.colorMode || '').split('\n').map((s) => s.trim());
+    const count = Math.max(qtyLines.length, denLines.length, colorLines.length, 1);
+    const rows = Array.from({ length: count }, (_, i) => ({
+      qty: qtyLines[i] || '',
+      density: denLines[i] || '',
+      color: colorLines[i] || '',
+    }));
 
     // В листе уже есть хотя бы одна запись бумаги — не трогаем, что введено
-    if (rows.some((r) => r.qty || r.density)) return rows;
+    if (rows.some((r) => r.qty || r.density || r.color)) return rows;
 
-    // В листе пусто — подтягиваем виды бумаги из ТЗ, как в окне завершения
-    const parsed = parsedOrdersMap.get(order.rowNumber) || parseTz(order.tz);
-    return paperRowsFromTz(parsed);
+    // В листе пусто — подтягиваем виды бумаги из ТЗ, как в окне завершения.
+    // Цветность из ТЗ подставляем ТОЛЬКО когда вид бумаги ровно один: иначе она
+    // «одна на всех», а у разных материалов цветность разная (это и просили починить).
+    const parsed = parsedOrdersMap.get(orderId(order)) || parseTz(order.tz);
+    const fromTz = paperRowsFromTz(parsed);
+    if (fromTz.length === 1 && parsed.color) fromTz[0].color = parsed.color;
+    return fromTz;
   }
 
   // Слияние строк бумаги: непустое значение из primary (карточка) побеждает,
-// пустые поля добиваются из secondary (черновик формы). Число строк — максимум.
+  // пустые поля добиваются из secondary (черновик формы). Число строк — максимум.
   function mergePaperRows(
-    primary: Array<{ qty: string; density: string }> | null | undefined,
-    secondary: Array<{ qty: string; density: string }> | null | undefined,
-  ): Array<{ qty: string; density: string }> {
+    primary: PaperRow[] | null | undefined,
+    secondary: PaperRow[] | null | undefined,
+  ): PaperRow[] {
     const a = primary || [];
     const b = secondary || [];
     const len = Math.max(a.length, b.length, 1);
     return Array.from({ length: len }, (_, i) => ({
       qty: (a[i]?.qty || '').trim() ? a[i].qty : (b[i]?.qty || ''),
       density: (a[i]?.density || '').trim() ? a[i].density : (b[i]?.density || ''),
+      color: (a[i]?.color || '').trim() ? a[i].color : (b[i]?.color || ''),
     }));
   }
 
-  function getPaperRows(order: Order): Array<{ qty: string; density: string }> {
-    return paperRowsByOrder[order.rowNumber] ?? rowsFromOrder(order);
+  function getPaperRows(order: Order): PaperRow[] {
+    return paperRowsByOrder[orderId(order)] ?? rowsFromOrder(order);
   }
 
-  function updatePaperRow(rowNumber: number, idx: number, field: 'qty' | 'density', value: string) {
+  function updatePaperRow(order: Order, idx: number, field: 'qty' | 'density' | 'color', value: string) {
     setPaperRowsByOrder((prev) => {
-      const base = prev[rowNumber] ?? rowsFromOrder(orders.find((o) => o.rowNumber === rowNumber));
+      const base = prev[orderId(order)] ?? rowsFromOrder(orders.find((o) => orderId(o) === orderId(order)));
       const next = base.map((r, i) => (i === idx ? { ...r, [field]: value } : r));
-      return { ...prev, [rowNumber]: next };
+      return { ...prev, [orderId(order)]: next };
     });
   }
 
-  function addPaperRow(rowNumber: number) {
+  function addPaperRow(order: Order) {
     setPaperRowsByOrder((prev) => ({
       ...prev,
-      [rowNumber]: [
-        ...(prev[rowNumber] ?? rowsFromOrder(orders.find((o) => o.rowNumber === rowNumber))),
-        { qty: '', density: '' },
+      [orderId(order)]: [
+        ...(prev[orderId(order)] ?? rowsFromOrder(orders.find((o) => orderId(o) === orderId(order)))),
+        { qty: '', density: '', color: '' },
       ],
     }));
   }
 
-  function removePaperRow(rowNumber: number, idx: number) {
-    const base = paperRowsByOrder[rowNumber] ?? rowsFromOrder(orders.find((o) => o.rowNumber === rowNumber));
+  function removePaperRow(order: Order, idx: number) {
+    const base = paperRowsByOrder[orderId(order)] ?? rowsFromOrder(orders.find((o) => orderId(o) === orderId(order)));
     const next = base.filter((_, i) => i !== idx);
-    setPaperRowsByOrder((prev) => ({ ...prev, [rowNumber]: next }));
-    void savePaperQty(rowNumber, next);
+    setPaperRowsByOrder((prev) => ({ ...prev, [orderId(order)]: next }));
+    void savePaperQty(order, next);
   }
 
   // Уход из поля бумаги в карточке: выражения («155+53») показываем посчитанными
-  // («208») и сохраняем результат, а не исходную арифметику.
-  const handlePaperBlur = (rowNumber: number) => {
-    const base = paperRowsByOrder[rowNumber] ?? rowsFromOrder(orders.find((o) => o.rowNumber === rowNumber));
-    const normalized = base.map((r) => ({ qty: normalizeMathField(r.qty), density: normalizeMathField(r.density) }));
-    setPaperRowsByOrder((prev) => ({ ...prev, [rowNumber]: normalized }));
-    void savePaperQty(rowNumber, normalized);
+  // («208») и сохраняем результат, а не исходную арифметику. Цветность («4+4»)
+  // арифметикой не считается — она просто обрезается от пробелов.
+  const handlePaperBlur = (order: Order) => {
+    const base = paperRowsByOrder[orderId(order)] ?? rowsFromOrder(orders.find((o) => orderId(o) === orderId(order)));
+    const normalized = base.map((r) => ({
+      qty: normalizeMathField(r.qty),
+      density: normalizeMathField(r.density),
+      color: r.color.trim(),
+    }));
+    setPaperRowsByOrder((prev) => ({ ...prev, [orderId(order)]: normalized }));
+    void savePaperQty(order, normalized);
   };
 
   // То же для строк бумаги в окне завершения.
   const handleCompletePaperBlur = (idx: number) => {
     setCompletePapers((prev) =>
       prev.map((p, i) =>
-        i === idx ? { qty: normalizeMathField(p.qty), density: normalizeMathField(p.density) } : p,
+        i === idx
+          ? { qty: normalizeMathField(p.qty), density: normalizeMathField(p.density), color: p.color.trim() }
+          : p,
       ),
     );
   };
@@ -925,7 +999,7 @@ export default function App() {
     setError('');
     setNotice('');
 
-    const parsed = parsedOrdersMap.get(order.rowNumber) || parseTz(order.tz);
+    const parsed = parsedOrdersMap.get(orderId(order)) || parseTz(order.tz);
 
     if (window.kabalAPI?.printOrderDocument) {
       const result = await window.kabalAPI.printOrderDocument({
@@ -954,9 +1028,9 @@ export default function App() {
 
   // Parsed cache
   const parsedOrdersMap = useMemo(() => {
-    const map = new Map<number, ParsedTz>();
+    const map = new Map<string, ParsedTz>();
     for (const o of orders) {
-      map.set(o.rowNumber, parseTz(o.tz, o.paperQuantity, o.paperType));
+      map.set(orderId(o), parseTz(o.tz, o.paperQuantity, o.paperType));
     }
     return map;
   }, [orders]);
@@ -965,7 +1039,7 @@ export default function App() {
   const availableMaterials = useMemo(() => {
     const set = new Set<string>();
     orders.forEach((o) => {
-      const parsed = parsedOrdersMap.get(o.rowNumber);
+      const parsed = parsedOrdersMap.get(orderId(o));
       if (parsed?.paper && parsed.paper !== 'Не указана') {
         set.add(parsed.paper);
       }
@@ -978,7 +1052,7 @@ export default function App() {
     // в текущих заявках. «Другое...» — служебный пункт формы, в фильтр не попадает.
     const set = new Set<string>();
     orders.forEach((o) => {
-      const parsed = parsedOrdersMap.get(o.rowNumber);
+      const parsed = parsedOrdersMap.get(orderId(o));
       if (parsed?.product) {
         set.add(parsed.product);
       }
@@ -1014,11 +1088,11 @@ export default function App() {
   // опрос каждый раз пересобирал бы индекс впустую.
   const hasQuery = query.trim() !== '';
   const searchIndex = useMemo(() => {
-    const map = new Map<number, { number: string; client: string; hay: string }>();
+    const map = new Map<string, { number: string; client: string; hay: string }>();
     if (!hasQuery) return map;
     for (const o of orders) {
-      const parsed = parsedOrdersMap.get(o.rowNumber);
-      map.set(o.rowNumber, {
+      const parsed = parsedOrdersMap.get(orderId(o));
+      map.set(orderId(o), {
         number: (o.orderNumber || '').toLowerCase(),
         client: (o.client || '').toLowerCase(),
         hay: [o.tz, o.manager, o.paperType, parsed?.product]
@@ -1033,7 +1107,7 @@ export default function App() {
     return orders
       .filter((order) => {
         const q = query.trim().toLowerCase();
-        const idx = searchIndex.get(order.rowNumber);
+        const idx = searchIndex.get(orderId(order));
         const matchNumber = q !== '' && Boolean(idx?.number.includes(q));
         const matchClient = q !== '' && Boolean(idx?.client.includes(q));
 
@@ -1055,7 +1129,7 @@ export default function App() {
         // чтобы новый печатник не требовал правки здесь.
         if (PRINTERS_CONFIG[statusFilter] && order.printer !== statusFilter) return false;
 
-        const parsed = parsedOrdersMap.get(order.rowNumber);
+        const parsed = parsedOrdersMap.get(orderId(order));
 
         // Product Filter
         if (productFilter !== 'all' && parsed?.product !== productFilter) {
@@ -1105,8 +1179,8 @@ export default function App() {
         return true;
       })
       .sort((a, b) => {
-        const parsedA = parsedOrdersMap.get(a.rowNumber);
-        const parsedB = parsedOrdersMap.get(b.rowNumber);
+        const parsedA = parsedOrdersMap.get(orderId(a));
+        const parsedB = parsedOrdersMap.get(orderId(b));
         const countOperations = (tags?: string[]) =>
           (tags || []).filter((id) => TAG_BY_ID[id]?.category === 'operation').length;
         let cmp = 0;
@@ -1161,7 +1235,7 @@ export default function App() {
 
   // Свободные заявки текущего списка — только их можно выделить и взять пакетом
   const selectableFreeRows = useMemo(
-    () => filteredOrders.filter((o) => !o.completed && !o.printer).map((o) => o.rowNumber),
+    () => filteredOrders.filter((o) => !o.completed && !o.printer).map((o) => orderId(o)),
     [filteredOrders],
   );
 
@@ -1212,8 +1286,8 @@ export default function App() {
   // После обновления таблицы выделение чистим от заявок, которые уже взяли или завершили
   useEffect(() => {
     setSelectedRows((prev) => {
-      const next = prev.filter((rowNumber) =>
-        orders.some((o) => o.rowNumber === rowNumber && !o.completed && !o.printer),
+      const next = prev.filter((id) =>
+        orders.some((o) => orderId(o) === id && !o.completed && !o.printer),
       );
       return next.length === prev.length ? prev : next;
     });
@@ -1243,7 +1317,7 @@ export default function App() {
     const map = new Map<string, number>();
     for (const order of orders) {
       if (order.completed) continue;
-      const tags = parsedOrdersMap.get(order.rowNumber)?.tags || [];
+      const tags = parsedOrdersMap.get(orderId(order))?.tags || [];
       for (const id of tags) map.set(id, (map.get(id) || 0) + 1);
     }
     return map;
@@ -1810,8 +1884,8 @@ export default function App() {
           ) : (
             <div className="compact-table-body">
               {visibleOrders.map((order) => {
-                const parsed = parsedOrdersMap.get(order.rowNumber) || parseTz(order.tz);
-                const isExpanded = expandedId === `${order.rowNumber}-${order.orderNumber}`;
+                const parsed = parsedOrdersMap.get(orderId(order)) || parseTz(order.tz);
+                const isExpanded = expandedId === orderId(order);
                 const isMyOrder = printer && order.printer === printer;
                 const printerConfig = PRINTERS_CONFIG[order.printer];
                 const statusConfig = order.status ? STATUS_BY_ID[order.status] : undefined;
@@ -1824,8 +1898,8 @@ export default function App() {
 
                 return (
                   <div
-                    key={`${order.rowNumber}-${order.orderNumber}`}
-                    className={`order-row-group ${isExpanded ? 'expanded' : ''} ${order.completed ? 'completed' : ''} ${order.printer ? 'claimed' : 'free'} ${selectedRows.includes(order.rowNumber) ? 'selected' : ''}`}
+                    key={orderId(order)}
+                    className={`order-row-group ${isExpanded ? 'expanded' : ''} ${order.completed ? 'completed' : ''} ${order.printer ? 'claimed' : 'free'} ${selectedRows.includes(orderId(order)) ? 'selected' : ''}`}
                     style={
                       order.printer && printerConfig && !order.completed
                         ? ({
@@ -1840,7 +1914,7 @@ export default function App() {
                     <div
                       className="compact-row"
                       style={gridStyle}
-                      onClick={() => setExpandedId(isExpanded ? null : `${order.rowNumber}-${order.orderNumber}`)}
+                      onClick={() => setExpandedId(isExpanded ? null : orderId(order))}
                     >
                       {showStatusWash && statusConfig && (
                         <div
@@ -1857,8 +1931,8 @@ export default function App() {
                           <input
                             type="checkbox"
                             className="row-select-box"
-                            checked={selectedRows.includes(order.rowNumber)}
-                            onChange={() => toggleRowSelection(order.rowNumber)}
+                            checked={selectedRows.includes(orderId(order))}
+                            onChange={() => toggleRowSelection(order)}
                             title="Выбрать заявку для пакетного взятия в работу"
                           />
                         ) : (
@@ -1870,6 +1944,11 @@ export default function App() {
                       <div className="col col-num">
                         <div className="order-num-tag">
                           <strong>№ {order.orderNumber}</strong>
+                          {order.sheet && order.sheet !== BASE_SHEET_TITLE && (
+                            <span className="sheet-year-tag" title={`Заявка на листе «${order.sheet}»`}>
+                              {order.sheet.replace('Печать_', '')}
+                            </span>
+                          )}
                           <button
                             className="btn-copy-num"
                             title="Скопировать номер"
@@ -2058,7 +2137,7 @@ export default function App() {
                         <button
                           className="btn-expand-toggle"
                           onClick={() =>
-                            setExpandedId(isExpanded ? null : `${order.rowNumber}-${order.orderNumber}`)
+                            setExpandedId(isExpanded ? null : orderId(order))
                           }
                           title={isExpanded ? 'Свернуть' : 'Развернуть полное ТЗ'}
                         >
@@ -2124,10 +2203,10 @@ export default function App() {
                                         <div className="calc-field">
                                           <input
                                             className="card-paper-input"
-                                            placeholder="кол-во листов"
+                                            placeholder="листов"
                                             value={row.qty}
-                                            onChange={(e) => updatePaperRow(order.rowNumber, idx, 'qty', e.target.value)}
-                                            onBlur={() => handlePaperBlur(order.rowNumber)}
+                                            onChange={(e) => updatePaperRow(order, idx, 'qty', e.target.value)}
+                                            onBlur={() => handlePaperBlur(order)}
                                             onKeyDown={(e) => {
                                               if (e.key === 'Enter') {
                                                 (e.target as HTMLInputElement).blur();
@@ -2139,10 +2218,10 @@ export default function App() {
                                         <div className="calc-field">
                                           <input
                                             className="card-paper-input"
-                                            placeholder="плотность / тип"
+                                            placeholder="плотность"
                                             value={row.density}
-                                            onChange={(e) => updatePaperRow(order.rowNumber, idx, 'density', e.target.value)}
-                                            onBlur={() => handlePaperBlur(order.rowNumber)}
+                                            onChange={(e) => updatePaperRow(order, idx, 'density', e.target.value)}
+                                            onBlur={() => handlePaperBlur(order)}
                                             onKeyDown={(e) => {
                                               if (e.key === 'Enter') {
                                                 (e.target as HTMLInputElement).blur();
@@ -2151,11 +2230,26 @@ export default function App() {
                                           />
                                           <CalcHint value={row.density} />
                                         </div>
+                                        <div className="calc-field card-paper-color">
+                                          <input
+                                            className="card-paper-input"
+                                            placeholder="цветность"
+                                            title="Цветность этой бумаги — у разных материалов она бывает разной"
+                                            value={row.color}
+                                            onChange={(e) => updatePaperRow(order, idx, 'color', e.target.value)}
+                                            onBlur={() => handlePaperBlur(order)}
+                                            onKeyDown={(e) => {
+                                              if (e.key === 'Enter') {
+                                                (e.target as HTMLInputElement).blur();
+                                              }
+                                            }}
+                                          />
+                                        </div>
                                         <button
                                           className="btn-remove-paper"
                                           title="Удалить этот вид бумаги"
                                           disabled={getPaperRows(order).length === 1}
-                                          onClick={() => removePaperRow(order.rowNumber, idx)}
+                                          onClick={() => removePaperRow(order, idx)}
                                         >
                                           ✕
                                         </button>
@@ -2163,7 +2257,7 @@ export default function App() {
                                     ))}
                                     <button
                                       className="btn-add-paper"
-                                      onClick={() => addPaperRow(order.rowNumber)}
+                                      onClick={() => addPaperRow(order)}
                                     >
                                       + Добавить вид бумаги
                                     </button>
@@ -2179,7 +2273,11 @@ export default function App() {
                               </div>
                               <div className="meta-row">
                                 <span className="meta-key">Цветность:</span>
-                                <span className="meta-val">{order.colorMode || parsed.color || '—'}</span>
+                                <span className="meta-val">
+                                  {order.colorMode
+                                    ? order.colorMode.split('\n').map((line) => line.trim()).filter(Boolean).join(' · ')
+                                    : parsed.color || '—'}
+                                </span>
                               </div>
                               {order.note && (
                                 <div className="meta-row note-row">
@@ -2501,13 +2599,13 @@ export default function App() {
               </aside>
 
               <div className="complete-form">
-              {/* F + G: бумага */}
+              {/* F + G + H: бумага и цветность каждой бумаги */}
               <div className="complete-section">
                 <div className="complete-section-head">
                   <h3>Использованная бумага</h3>
                   <button
                     className="btn-add-paper"
-                    onClick={() => setCompletePapers((prev) => [...prev, { qty: '', density: '' }])}
+                    onClick={() => setCompletePapers((prev) => [...prev, { qty: '', density: '', color: '' }])}
                   >
                     + Добавить вид бумаги
                   </button>
@@ -2517,6 +2615,7 @@ export default function App() {
                   <div className="paper-row-head">
                     <span>Кол-во листов (F)</span>
                     <span>Плотность / тип (G)</span>
+                    <span>Цветность (H)</span>
                     <span />
                   </div>
                   {completePapers.map((paper, idx) => (
@@ -2550,6 +2649,20 @@ export default function App() {
                         />
                         <CalcHint value={paper.density} />
                       </div>
+                      <div className="calc-field">
+                        <input
+                          type="text"
+                          placeholder="напр. 4+4"
+                          title="Цветность этой бумаги — у разных материалов она бывает разной"
+                          value={paper.color}
+                          onChange={(e) =>
+                            setCompletePapers((prev) =>
+                              prev.map((p, i) => (i === idx ? { ...p, color: e.target.value } : p)),
+                            )
+                          }
+                          onBlur={() => handleCompletePaperBlur(idx)}
+                        />
+                      </div>
                       <button
                         className="btn-remove-paper"
                         title="Удалить этот вид бумаги"
@@ -2563,17 +2676,11 @@ export default function App() {
                 </div>
               </div>
 
-              {/* H: цветность */}
-              <div className="complete-section">
-                <h3>Цветность (H)</h3>
-                <input
-                  className="complete-input"
-                  type="text"
-                  placeholder="напр. 4+4"
-                  value={completeColor}
-                  onChange={(e) => setCompleteColor(e.target.value)}
-                />
-              </div>
+              {/* H: цветность пишется по строкам — у каждой бумаги своя, как F и G */}
+              <p className="complete-hint complete-color-note">
+                Цветность (H) записывается построчно вместе с бумагой: у мелованной может быть 4+4,
+                у офсетной — 1+0. Строки без цветности в H не попадают.
+              </p>
 
               {/* I: послепечатные работы */}
               <div className="complete-section">
@@ -2612,7 +2719,7 @@ export default function App() {
           orderNumber={cutTarget.orderNumber}
           client={cutTarget.client}
           tz={cutTarget.tz}
-          parsed={parsedOrdersMap.get(cutTarget.rowNumber) || parseTz(cutTarget.tz)}
+          parsed={parsedOrdersMap.get(orderId(cutTarget)) || parseTz(cutTarget.tz)}
           onClose={() => setCutTarget(null)}
         />
       )}
@@ -2623,16 +2730,16 @@ export default function App() {
           orderNumber={precalcTarget.orderNumber}
           client={precalcTarget.client}
           tz={precalcTarget.tz}
-          parsed={parsedOrdersMap.get(precalcTarget.rowNumber) || parseTz(precalcTarget.tz)}
+          parsed={parsedOrdersMap.get(orderId(precalcTarget)) || parseTz(precalcTarget.tz)}
           onWriteQty={(sheets) => {
             const order = precalcTarget;
             // Пишем в первую строку бумаги (F) — там же, где печатник вводит
             // расход вручную. Пустые поля не затираем.
-            const rows = (paperRowsByOrder[order.rowNumber] ?? rowsFromOrder(order)).map((r, i) =>
+            const rows = (paperRowsByOrder[orderId(order)] ?? rowsFromOrder(order)).map((r, i) =>
               i === 0 ? { ...r, qty: String(sheets) } : r,
             );
-            setPaperRowsByOrder((prev) => ({ ...prev, [order.rowNumber]: rows }));
-            void savePaperQty(order.rowNumber, rows);
+            setPaperRowsByOrder((prev) => ({ ...prev, [orderId(order)]: rows }));
+            void savePaperQty(order, rows);
             setPrecalcTarget(null);
           }}
           onClose={() => setPrecalcTarget(null)}

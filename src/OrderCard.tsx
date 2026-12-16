@@ -20,6 +20,7 @@ import {
   STATUS_BY_ID,
   getDeadlineState,
   hexToRgba,
+  orderId,
   type Order,
 } from './orderConfig';
 import type { ParsedTz } from './parseTz';
@@ -36,9 +37,9 @@ export function isRemoteResource(value: string): boolean {
   return /^https?:\/\//i.test(String(value || '').trim());
 }
 
-/** Ключ карточки: строка листа + номер заявки (переиспользованная строка не «прилипает»). */
+/** Ключ карточки: лист + строка листа + номер заявки (переиспользованная строка не «прилипает»). */
 export function orderCardKey(order: Order): string {
-  return `${order.rowNumber}-${order.orderNumber}`;
+  return `${orderId(order)}-${order.orderNumber}`;
 }
 
 interface OrderCardProps {
