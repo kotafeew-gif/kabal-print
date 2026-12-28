@@ -8,11 +8,10 @@ import React, { Fragment, useEffect, useMemo, useState } from 'react';
 import { CheckCircle2, ChevronLeft, ChevronRight, X } from 'lucide-react';
 import {
   NO_STATUS_COLOR,
-  ORDER_STATUSES,
-  PRINTERS_CONFIG,
   orderId,
   type Order,
 } from './orderConfig';
+import { type StatusConfig, useSettings } from './settings';
 import type { ParsedTz } from './parseTz';
 import {
   MONTHS_NOM,
@@ -35,6 +34,7 @@ interface CalendarBoardProps {
   onClaim: (order: Order, e: React.MouseEvent) => void;
   onUnclaim: (order: Order, e: React.MouseEvent) => void;
   onComplete: (order: Order, e: React.MouseEvent) => void;
+  onClearReady?: (order: Order, e: React.MouseEvent) => void;
   onOpenFolder: (path: string, e: React.MouseEvent) => void;
   onPrint: (order: Order, e: React.MouseEvent) => void;
 }
@@ -60,10 +60,10 @@ function readStoredMonth(): Date {
 }
 
 /** Полоска статусов: активные заявки дня по стадиям производства. */
-function stripeSegments(group: DayGroup): Array<{ key: string; color: string; percent: number }> {
+function stripeSegments(group: DayGroup, statuses: StatusConfig[]): Array<{ key: string; color: string; percent: number }> {
   const total = group.active || 1;
   const segments: Array<{ key: string; color: string; percent: number }> = [];
-  for (const status of ORDER_STATUSES) {
+  for (const status of statuses) {
     const count = group.statusCounts[status.id] || 0;
     if (count) segments.push({ key: status.id, color: status.color, percent: (count / total) * 100 });
   }
@@ -72,9 +72,9 @@ function stripeSegments(group: DayGroup): Array<{ key: string; color: string; pe
   return segments;
 }
 
-function stripeTitle(group: DayGroup): string {
+function stripeTitle(group: DayGroup, statuses: StatusConfig[]): string {
   const parts: string[] = [];
-  for (const status of ORDER_STATUSES) {
+  for (const status of statuses) {
     const count = group.statusCounts[status.id] || 0;
     if (count) parts.push(`${status.label} ${count}`);
   }
@@ -91,9 +91,11 @@ export default function CalendarBoard({
   onClaim,
   onUnclaim,
   onComplete,
+  onClearReady,
   onOpenFolder,
   onPrint,
 }: CalendarBoardProps) {
+  const { statuses, printerList, getPrinter } = useSettings();
   const [monthDate, setMonthDate] = useState<Date>(readStoredMonth);
   const [dayModal, setDayModal] = useState<DayModalKey | null>(null);
   const [openOrder, setOpenOrder] = useState<Order | null>(null);
@@ -209,11 +211,11 @@ export default function CalendarBoard({
             <div className="calendar-cell-main">
               <span className="calendar-total">{group.total}</span>
               <span className="calendar-chips">
-                {Object.entries(PRINTERS_CONFIG).map(([pkey, cfg]) => {
-                  const count = group.byPrinter[pkey] || 0;
+                {printerList.map((cfg) => {
+                  const count = group.byPrinter[cfg.key] || 0;
                   if (!count) return null;
                   return (
-                    <span key={pkey} className="calendar-chip" title={`${cfg.label}: ${count}`}>
+                    <span key={cfg.key} className="calendar-chip" title={`${cfg.label}: ${count}`}>
                       <i style={{ background: cfg.color }} />
                       {count}
                     </span>
@@ -230,8 +232,8 @@ export default function CalendarBoard({
             </div>
 
             {group.active > 0 && (
-              <div className="calendar-stripe" title={stripeTitle(group)}>
-                {stripeSegments(group).map((seg) => (
+              <div className="calendar-stripe" title={stripeTitle(group, statuses)}>
+                {stripeSegments(group, statuses).map((seg) => (
                   <i key={seg.key} style={{ width: `${seg.percent}%`, background: seg.color }} />
                 ))}
               </div>
@@ -262,8 +264,8 @@ export default function CalendarBoard({
 
         <div className="calendar-legend">
           <span className="calendar-legend-label">Печатники:</span>
-          {Object.entries(PRINTERS_CONFIG).map(([pkey, cfg]) => (
-            <span key={pkey} className="calendar-legend-item">
+          {printerList.map((cfg) => (
+            <span key={cfg.key} className="calendar-legend-item">
               <i className="calendar-chip-dot" style={{ background: cfg.color }} />
               {cfg.label}
             </span>
@@ -331,6 +333,7 @@ export default function CalendarBoard({
                         onOpen={(o) => setOpenOrder(o)}
                         onClaim={onClaim}
                         onComplete={onComplete}
+                        onClearReady={onClearReady}
                         onOpenFolder={onOpenFolder}
                         onPrint={onPrint}
                       />
@@ -356,7 +359,7 @@ export default function CalendarBoard({
                         <b>№ {order.orderNumber}</b>
                         <span className="calendar-done-client">{order.client || '—'}</span>
                         <span className="calendar-done-printer">
-                          {PRINTERS_CONFIG[order.printer]?.label || ''}
+                          {getPrinter(order.printer)?.label || ''}
                         </span>
                       </div>
                     ))}
@@ -385,6 +388,7 @@ export default function CalendarBoard({
           onClaim={onClaim}
           onUnclaim={onUnclaim}
           onComplete={onComplete}
+          onClearReady={onClearReady}
           onOpenFolder={onOpenFolder}
           onPrint={onPrint}
         />

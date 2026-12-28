@@ -20,63 +20,52 @@ export interface Order {
   printer: string;
   manager: string;
   completed: boolean;
-  /** Статус производства: «Монтаж», «Печать», «На ламинации», «На резке», «Сборка»,
-   *  «Согласование», «Подряд», «Пока стоп» */
+  /** Статус производства: id из настроек («Монтаж», «Печать», …) */
   status?: string;
   sheetId?: number;
+  /**
+   * Пометка менеджерской программы об изменении заявки (столбец X листа).
+   * Одна или несколько строк через \n: «ИЗМЕНЕНО 28.12.2026 22:19: ТИРАЖ: 5 экз. → 7 экз.»
+   */
+  editMark?: string;
+  /**
+   * Заявку отметил готовой другой печатник (скрытый лист `__PRINT_READY__`),
+   * потому что она его, но в ней не заполнена бумага (F/G/H). Владелец видит
+   * подсветку «готова — заполни бумагу и заверши»; завершение/отказ метку снимают.
+   */
+  readyBy?: string;
+  readyAt?: string;
 }
-
-export const PRINTERS_CONFIG: Record<string, { label: string; color: string; badgeClass: string }> = {
-  в: { label: 'Валера', color: '#c27ba0', badgeClass: 'badge-valera' },
-  к: { label: 'Андрей', color: '#00ffff', badgeClass: 'badge-andrey' },
-  m: { label: 'Коля', color: '#4a86e8', badgeClass: 'badge-kolya' },
-  // Савелий: оливковый — самый далёкий по цвету от трёх «наших» и от шести статусов
-  // (ΔE ≥ 54 до ближайшего #eab308 «Согласование»), при этом чёрный текст на заливке
-  // в листе читается (контраст ~5:1).
-  с: { label: 'Савелий', color: '#808000', badgeClass: 'badge-saveliy' },
-};
-
-export interface OrderStatusConfig {
-  /** Значение, которое уходит в лист статусов */
-  id: string;
-  label: string;
-  /** Насыщенный цвет статуса — подкраска первых ячеек строки и колонки доски */
-  color: string;
-  badgeClass: string;
-}
-
-/** Статусы производства: порядок = порядок в выпадающем списке, на доске и при сортировке.
- *  Последовательность производственная: монтаж → печать → ламинация → резка → сборка →
- *  согласование → подряд, «Пока стоп» — последним, как исключение из потока.
- *  Цвета «На ламинации» (#6b4423 какао) и «На резке» (#86198f пурпур) выбраны по ΔE ≥ 36 до
- *  остальных статусов, печатников, «Без статуса» и «Готово». Ламинация коричневая, а не
- *  зелёная: на экране видна ПОДКРАСКА строки (цвет на 50% поверх белого), и любой зелёный —
- *  хоть тёмный, хоть бирюзовый — при осветлении даёт тот же светло-зелёный, что «Монтаж»
- *  (ΔE 25–30, ниже порога различимости). Коричневый к «Подряду» 29, но «Подряда» в разы
- *  меньше, чем «Монтажа», так что путаница почти не встречается. */
-export const ORDER_STATUSES: OrderStatusConfig[] = [
-  { id: 'Монтаж', label: 'Монтаж', color: '#22c55e', badgeClass: 'status-montazh' },
-  { id: 'Печать', label: 'Печать', color: '#3b82f6', badgeClass: 'status-pechat' },
-  { id: 'На ламинации', label: 'На ламинации', color: '#6b4423', badgeClass: 'status-laminaciya' },
-  { id: 'На резке', label: 'На резке', color: '#86198f', badgeClass: 'status-rezka' },
-  { id: 'Сборка', label: 'Сборка', color: '#8b5cf6', badgeClass: 'status-sborka' },
-  { id: 'Согласование', label: 'Согласование', color: '#eab308', badgeClass: 'status-soglasovanie' },
-  { id: 'Подряд', label: 'Подряд', color: '#f97316', badgeClass: 'status-podryad' },
-  { id: 'Пока стоп', label: 'Пока стоп', color: '#ef4444', badgeClass: 'status-stop' },
-];
-
-export const STATUS_BY_ID: Record<string, OrderStatusConfig> = ORDER_STATUSES.reduce(
-  (acc, item) => {
-    acc[item.id] = item;
-    return acc;
-  },
-  {} as Record<string, OrderStatusConfig>,
-);
-
-export const STATUS_SORT_INDEX = new Map(ORDER_STATUSES.map((item, index) => [item.id, index]));
 
 /** Колонка «Без статуса» на доске: заявки, которым статус ещё не назначен. */
 export const NO_STATUS_COLOR = '#94a3b8';
+
+/**
+ * Заполнены ли ВСЕ данные по бумаге (F — кол-во листов, G — плотность/тип,
+ * H — цветность). Проверяем построчно: у каждого вида бумаги должны быть все
+ * три поля — иначе чужую заявку завершать нельзя (заполнит только владелец).
+ * Источник — значения из листа (order.paperQuantity/paperType/colorMode), а НЕ
+ * подсказка из ТЗ: печатник должен реально внести расход.
+ */
+export function splitPaperLines(value?: string): string[] {
+  const text = String(value ?? '').replace(/\r\n/g, '\n').replace(/\n+$/, '');
+  if (!text.trim()) return [];
+  return text.split('\n').map((line) => line.trim());
+}
+
+export function isPaperComplete(
+  order: Pick<Order, 'paperQuantity' | 'paperType' | 'colorMode'>,
+): boolean {
+  const qty = splitPaperLines(order.paperQuantity);
+  const density = splitPaperLines(order.paperType);
+  const color = splitPaperLines(order.colorMode);
+  const rows = Math.max(qty.length, density.length, color.length);
+  if (rows === 0) return false;
+  for (let i = 0; i < rows; i += 1) {
+    if (!qty[i] || !density[i] || !color[i]) return false;
+  }
+  return true;
+}
 
 /** #rrggbb → rgba(r, g, b, alpha) — для мягкой подкраски строк и колонок. */
 export function hexToRgba(hex: string, alpha: number): string {

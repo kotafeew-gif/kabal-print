@@ -22,7 +22,8 @@ import {
   Tag,
   FolderOpen,
   Globe2,
-  Grid2x2
+  Grid2x2,
+  Settings
 } from 'lucide-react';
 import './style.css';
 import { TAG_BY_ID, TAGS_BY_CATEGORY, CATEGORY_LABELS, CATEGORY_ORDER, PRODUCT_TYPES, type TagCategory } from './dictionaries';
@@ -35,28 +36,37 @@ import PaperCutCalculator from './PaperCutCalculator';
 export type { ParsedTz };
 
 import {
-  PRINTERS_CONFIG,
-  ORDER_STATUSES,
-  STATUS_BY_ID,
-  STATUS_SORT_INDEX,
   hexToRgba,
   parseDeadlineMs,
   getDeadlineState,
+  isPaperComplete,
   orderId,
   BASE_SHEET_TITLE,
   type Order,
 } from './orderConfig';
+import {
+  SettingsContext,
+  badgeStyle,
+  createRuntime,
+  loadLocalSettings,
+  normalizeSettings,
+  saveLocalSettings,
+  type AppSettings,
+  type SettingsRuntime,
+} from './settings';
 import KanbanBoard from './KanbanBoard';
 import CalendarBoard from './CalendarBoard';
 import ModalShell from './Modal';
+import SettingsModal from './SettingsModal';
+import { EditMarkBadge, EditMarkList } from './EditMark';
 
 export type { Order } from './orderConfig';
-export { PRINTERS_CONFIG, ORDER_STATUSES, STATUS_BY_ID, hexToRgba } from './orderConfig';
+export { DEFAULT_PRINTERS, DEFAULT_STATUSES } from './settings';
 
 declare global {
   interface Window {
     kabalAPI?: {
-      loadOrders: () => Promise<{ success: boolean; orders?: Order[]; error?: string }>;
+      loadOrders: () => Promise<{ success: boolean; orders?: Order[]; settings?: AppSettings; error?: string }>;
       claimOrder: (data: { rowNumber: number; sheet?: string; printer: string }) => Promise<{ success: boolean; error?: string; warning?: string }>;
       claimOrders?: (data: {
         /** Заявки выделяются и из разных листов: строка 5 есть в каждом году */
@@ -72,9 +82,15 @@ declare global {
       unclaimOrder?: (data: { rowNumber: number; sheet?: string }) => Promise<{ success: boolean; error?: string; warning?: string }>;
       savePaperQty?: (data: { rowNumber: number; sheet?: string; paperQty?: string; paperDensity?: string; paperColor?: string }) => Promise<{ success: boolean; error?: string }>;
       setOrderStatus?: (data: { rowNumber: number; sheet?: string; orderNumber: string; status: string }) => Promise<{ success: boolean; error?: string }>;
+      markOrderReady?: (data: { rowNumber: number; sheet?: string; orderNumber?: string; printer: string }) => Promise<{ success: boolean; readyBy?: string; readyAt?: string; error?: string }>;
+      clearOrderReady?: (data: { rowNumber: number; sheet?: string; orderNumber?: string }) => Promise<{ success: boolean; cleared?: boolean; error?: string }>;
+      saveSettings?: (data: { settings: AppSettings }) => Promise<{ success: boolean; settings?: AppSettings; error?: string }>;
       completeOrder: (data: {
         rowNumber: number;
         sheet?: string;
+        orderNumber?: string;
+        /** Кто завершает: нужен, чтобы проверить правило чужой заявки (бумага F/G/H) */
+        printer?: string;
         paperQty?: string;
         paperDensity?: string;
         colorMode?: string;
@@ -152,6 +168,7 @@ const INITIAL_MOCK_ORDERS: Order[] = [
     printer: '',
     manager: 'Елена',
     completed: false,
+    editMark: 'ИЗМЕНЕНО 28.12.2026 22:19: ТИРАЖ: 5 экз. → 7 экз.\nИЗМЕНЕНО 28.12.2026 22:20: Бумага: Мелованная 130 г/м² → Мелованная 170 г/м²; Добавлено: «Ламинация : Матовая, 30 мк, 1+1»',
   },
   {
     rowNumber: 3,
@@ -273,6 +290,17 @@ let localMockOrders = [...INITIAL_MOCK_ORDERS];
 
 
 export default function App() {
+  // Настройки: печатники и статусы производства (редактируются в окне «Настройки»,
+  // в приложении приходят из служебного листа таблицы вместе с заявками).
+  const [settings, setSettings] = useState<AppSettings>(() => loadLocalSettings());
+  const runtime: SettingsRuntime = useMemo(() => createRuntime(settings), [settings]);
+  // Локальные псевдонимы: весь остальной код App читает активные списки отсюда.
+  const PRINTERS_CONFIG = runtime.printers;
+  const ORDER_STATUSES = runtime.statuses;
+  const STATUS_BY_ID = runtime.statusesById;
+  const STATUS_SORT_INDEX = runtime.statusSortIndex;
+  const [settingsOpen, setSettingsOpen] = useState(false);
+
   const [orders, setOrders] = useState<Order[]>([]);
   const [printer, setPrinter] = useState('');
   const [expandedId, setExpandedId] = useState<string | null>(null);
@@ -452,6 +480,15 @@ export default function App() {
           // старые, экран не перезаписываем; свежее придёт после записи.
           if (mutationTickRef.current !== startTick) return;
           setOrders(result.orders);
+          if (result.settings) {
+            // Настройки приходят тем же запросом, что и заявки: правка на другом
+            // компьютере доезжает сюда за один тик опроса. Сравниваем, чтобы не
+            // перестраивать списки каждый тик впустую.
+            setSettings((prev) => {
+              const next = normalizeSettings(result.settings);
+              return JSON.stringify(prev) === JSON.stringify(next) ? prev : next;
+            });
+          }
           setError('');
         } else {
           setError(result.error || 'Ошибка загрузки заказов из Google Таблицы');
@@ -528,6 +565,42 @@ export default function App() {
       if (typeof unsubscribe === 'function') unsubscribe();
     };
   }, []);
+
+  // Печатника могли удалить из настроек (например, уволился) — сбрасываем выбор
+  // и фильтр, иначе в селекте окажется значение, которого больше нет в списке.
+  useEffect(() => {
+    if (printer && !runtime.printers[printer]) setPrinter('');
+  }, [printer, runtime]);
+
+  useEffect(() => {
+    const special = ['all', 'free', 'my', 'my-free'];
+    if (!special.includes(statusFilter) && !runtime.printers[statusFilter]) {
+      setStatusFilter('all');
+    }
+  }, [statusFilter, runtime]);
+
+  // Сохранение настроек: в приложении — в скрытый лист таблицы (общие для всех),
+  // в веб-режиме — в localStorage. Список заявок перечитываем, чтобы значения
+  // статусов/печатников в строках сразу перерисовались по новым цветам.
+  const handleSaveSettings = async (next: AppSettings): Promise<{ success: boolean; error?: string }> => {
+    if (window.kabalAPI?.saveSettings) {
+      const result = await window.kabalAPI.saveSettings({ settings: next });
+      if (!result.success) {
+        return { success: false, error: result.error || 'Не удалось сохранить настройки' };
+      }
+      const normalized = normalizeSettings(result.settings || next);
+      setSettings(normalized);
+      saveLocalSettings(normalized);
+      setSettingsOpen(false);
+      await load({ force: true });
+      return { success: true };
+    }
+    const normalized = normalizeSettings(next);
+    setSettings(normalized);
+    saveLocalSettings(normalized);
+    setSettingsOpen(false);
+    return { success: true };
+  };
 
   // Claim Order
   async function handleClaim(order: Order, e?: React.MouseEvent) {
@@ -692,13 +765,103 @@ export default function App() {
         mutationDepthRef.current -= 1;
       }
     } else {
-      localMockOrders = localMockOrders.map((o) => (orderId(o) === orderId(order) ? { ...o, printer: '' } : o));
+      localMockOrders = localMockOrders.map((o) => (orderId(o) === orderId(order) ? { ...o, printer: '', readyBy: '', readyAt: '' } : o));
       setOrders([...localMockOrders]);
     }
   }
 
-  // Complete Order — открывает форму заполнения F/G/H/I
+  // Отметить чужую заявку «готова, но нужна бумага»: завершение НЕ происходит,
+  // метка ложится в скрытый лист и подсвечивает заявку у её владельца.
+  async function markOrderReady(order: Order) {
+    if (!printer) {
+      setError('Сначала выберите себя (печатника) в верхнем меню');
+      return;
+    }
+    setError('');
+    setNotice('');
+    const ownerLabel = runtime.getPrinter(order.printer)?.label || order.printer || 'владелец';
+    const doneText = `Заявка № ${order.orderNumber} отмечена как готовая. Заполнить бумагу и завершить её должен ${ownerLabel}.`;
+    mutationDepthRef.current += 1;
+    mutationTickRef.current += 1;
+    try {
+      if (window.kabalAPI?.markOrderReady) {
+        const result = await window.kabalAPI.markOrderReady({
+          rowNumber: order.rowNumber,
+          sheet: order.sheet,
+          orderNumber: order.orderNumber,
+          printer,
+        });
+        if (!result.success) {
+          setError(result.error || 'Не удалось отметить заявку готовой');
+          await load({ force: true });
+          return;
+        }
+        setOrders((prev) =>
+          prev.map((o) =>
+            orderId(o) === orderId(order)
+              ? { ...o, readyBy: result.readyBy || printer, readyAt: result.readyAt || '' }
+              : o,
+          ),
+        );
+        setNotice(doneText);
+        await load({ force: true });
+      } else {
+        localMockOrders = localMockOrders.map((o) =>
+          orderId(o) === orderId(order) ? { ...o, readyBy: printer, readyAt: 'только что' } : o,
+        );
+        setOrders([...localMockOrders]);
+        setNotice(doneText);
+      }
+    } finally {
+      mutationDepthRef.current -= 1;
+    }
+  }
+
+  // Снять метку «готова, но нужна бумага» вручную (нажали «Готово» случайно)
+  async function handleClearReady(order: Order, e?: React.MouseEvent) {
+    if (e) e.stopPropagation();
+    setError('');
+    setNotice('');
+    mutationDepthRef.current += 1;
+    mutationTickRef.current += 1;
+    try {
+      if (window.kabalAPI?.clearOrderReady) {
+        const result = await window.kabalAPI.clearOrderReady({
+          rowNumber: order.rowNumber,
+          sheet: order.sheet,
+          orderNumber: order.orderNumber,
+        });
+        if (!result.success) {
+          setError(result.error || 'Не удалось снять метку готовности');
+          return;
+        }
+        setOrders((prev) =>
+          prev.map((o) => (orderId(o) === orderId(order) ? { ...o, readyBy: '', readyAt: '' } : o)),
+        );
+        if (result.cleared !== false) {
+          setNotice(`Метка готовности снята с заявки № ${order.orderNumber}`);
+        }
+        await load({ force: true });
+      } else {
+        localMockOrders = localMockOrders.map((o) =>
+          orderId(o) === orderId(order) ? { ...o, readyBy: '', readyAt: '' } : o,
+        );
+        setOrders([...localMockOrders]);
+        setNotice(`Метка готовности снята с заявки № ${order.orderNumber}`);
+      }
+    } finally {
+      mutationDepthRef.current -= 1;
+    }
+  }
+
+  // Complete Order: своя заявка — всегда форма завершения; чужая — только если
+  // вся бумага (F/G/H) заполнена. Иначе не завершаем, а ставим метку владельцу.
   function handleComplete(order: Order, e?: React.MouseEvent) {
+    if (e) e.stopPropagation();
+    if (order.printer && printer && order.printer !== printer && !isPaperComplete(order)) {
+      void markOrderReady(order);
+      return;
+    }
     openCompleteForm(order, e);
   }
 
@@ -781,6 +944,8 @@ export default function App() {
         const result = await window.kabalAPI.completeOrder({
           rowNumber: completeTarget.rowNumber,
           sheet: completeTarget.sheet,
+          orderNumber: completeTarget.orderNumber,
+          printer,
           paperQty,
           paperDensity,
           colorMode: paperColor,
@@ -795,7 +960,7 @@ export default function App() {
       } else {
         localMockOrders = localMockOrders.map((o) =>
           orderId(o) === orderId(completeTarget)
-            ? { ...o, completed: true, paperQuantity: paperQty, paperType: paperDensity, colorMode: paperColor, note: completePostpress }
+            ? { ...o, completed: true, paperQuantity: paperQty, paperType: paperDensity, colorMode: paperColor, note: completePostpress, readyBy: '', readyAt: '' }
             : o,
         );
         setOrders([...localMockOrders]);
@@ -1231,6 +1396,7 @@ export default function App() {
     sortDirection,
     parsedOrdersMap,
     searchIndex,
+    runtime,
   ]);
 
   // Свободные заявки текущего списка — только их можно выделить и взять пакетом
@@ -1338,6 +1504,7 @@ export default function App() {
   };
 
   return (
+    <SettingsContext.Provider value={runtime}>
     <div className="app-container">
       {/* Top Header */}
       <header className="app-header">
@@ -1376,7 +1543,8 @@ export default function App() {
           </div>
         </div>
 
-        {/* User Identity Selector */}
+        {/* User Identity Selector + Настройки */}
+        <div className="header-right">
         <div className="printer-identity-card">
           <div className="identity-label">
             <User size={15} />
@@ -1397,10 +1565,20 @@ export default function App() {
             ))}
           </select>
           {printer && (
-            <span className={`printer-chip ${PRINTERS_CONFIG[printer]?.badgeClass || ''}`}>
+            <span className="printer-chip" style={badgeStyle(PRINTERS_CONFIG[printer]?.color)}>
               {PRINTERS_CONFIG[printer]?.label}
             </span>
           )}
+        </div>
+        <button
+          type="button"
+          className="btn-settings"
+          onClick={() => setSettingsOpen(true)}
+          title="Настройки: печатники и статусы производства"
+        >
+          <Settings size={16} />
+          <span>Настройки</span>
+        </button>
         </div>
       </header>
 
@@ -1887,8 +2065,14 @@ export default function App() {
                 const parsed = parsedOrdersMap.get(orderId(order)) || parseTz(order.tz);
                 const isExpanded = expandedId === orderId(order);
                 const isMyOrder = printer && order.printer === printer;
-                const printerConfig = PRINTERS_CONFIG[order.printer];
-                const statusConfig = order.status ? STATUS_BY_ID[order.status] : undefined;
+                const printerConfig = runtime.getPrinter(order.printer);
+                const statusConfig = runtime.getStatus(order.status);
+                const statusInList = !order.status || Boolean(STATUS_BY_ID[order.status]);
+                const paperComplete = isPaperComplete(order);
+                // Метка «готова, но нужна бумага» (ставит чужой печатник, нажав «Завершить»)
+                const readyMark = Boolean(order.readyBy) && !order.completed;
+                const ownerReady = readyMark && Boolean(isMyOrder);
+                const readyById = runtime.getPrinter(order.readyBy)?.label || order.readyBy || '';
                 // Подкраска статусом: первые две ячейки (№ и срок) + плавный переход
                 // в цвет печатника. Граница = отступ строки 14px + чекбокс + № + срок
                 // и три зазора по 8px (колонка выделения теперь первая).
@@ -1899,7 +2083,7 @@ export default function App() {
                 return (
                   <div
                     key={orderId(order)}
-                    className={`order-row-group ${isExpanded ? 'expanded' : ''} ${order.completed ? 'completed' : ''} ${order.printer ? 'claimed' : 'free'} ${selectedRows.includes(orderId(order)) ? 'selected' : ''}`}
+                    className={`order-row-group ${isExpanded ? 'expanded' : ''} ${order.completed ? 'completed' : ''} ${order.printer ? 'claimed' : 'free'} ${selectedRows.includes(orderId(order)) ? 'selected' : ''} ${ownerReady ? 'owner-ready' : ''} ${readyMark && !ownerReady ? 'ready-waiting' : ''}`}
                     style={
                       order.printer && printerConfig && !order.completed
                         ? ({
@@ -2062,7 +2246,10 @@ export default function App() {
                       {/* Печатник */}
                       <div className="col col-printer">
                         {order.printer ? (
-                          <span className={`status-badge ${printerConfig?.badgeClass || 'badge-claimed'}`}>
+                          <span
+                            className="status-badge"
+                            style={badgeStyle(printerConfig?.color)}
+                          >
                             <User size={13} />
                             {printerConfig?.label || order.printer}
                           </span>
@@ -2075,7 +2262,36 @@ export default function App() {
                       </div>
 
                       {/* Статус производства — выпадающий список в рамке статуса */}
-                      <div className="col col-status" onClick={(e) => e.stopPropagation()}>
+                      <div
+                        className={`col col-status ${order.editMark || readyMark ? 'has-edit-mark' : ''}`}
+                        onClick={(e) => e.stopPropagation()}
+                      >
+                        {readyMark && (
+                          <span
+                            className={`ready-chip ${ownerReady ? 'ready-chip-owner' : ''}`}
+                            title={`Готовой заявку отметил ${readyById}${order.readyAt ? ` · ${order.readyAt}` : ''}${
+                              paperComplete ? ' · бумага заполнена' : ' · бумага не заполнена'
+                            }`}
+                          >
+                            <span>
+                              {ownerReady
+                                ? paperComplete
+                                  ? 'Готова — заверши'
+                                  : 'Готова — заполни бумагу'
+                                : paperComplete
+                                  ? 'Готова к завершению'
+                                  : 'Готова — ждёт бумагу'}
+                            </span>
+                            <button
+                              type="button"
+                              className="ready-chip-x"
+                              title="Снять метку готовности (если нажали случайно)"
+                              onClick={(e) => handleClearReady(order, e)}
+                            >
+                              ✕
+                            </button>
+                          </span>
+                        )}
                         {order.completed ? (
                           <span className="status-badge badge-done">
                             <CheckCircle2 size={13} />
@@ -2083,7 +2299,8 @@ export default function App() {
                           </span>
                         ) : (
                           <select
-                            className={`status-select ${statusConfig ? statusConfig.badgeClass : 'status-empty'}`}
+                            className={`status-select ${statusConfig ? '' : 'status-empty'}`}
+                            style={statusConfig ? badgeStyle(statusConfig.color) : undefined}
                             value={order.status || ''}
                             title="Статус заявки"
                             onMouseDown={(e) => e.stopPropagation()}
@@ -2096,8 +2313,14 @@ export default function App() {
                                 {item.label}
                               </option>
                             ))}
+                            {!statusInList && order.status && (
+                              <option value={order.status}>
+                                {statusConfig?.label || order.status} (вне списка)
+                              </option>
+                            )}
                           </select>
                         )}
+                        <EditMarkBadge mark={order.editMark} number={order.orderNumber} />
                       </div>
 
                       {/* Quick Action Button */}
@@ -2130,8 +2353,22 @@ export default function App() {
                               <Undo2 size={13} />
                             </button>
                           </div>
-                        ) : (
+                        ) : !printer ? (
                           <span className="in-progress-note">В работе</span>
+                        ) : (
+                          <div className="actions-cluster">
+                            <button
+                              className={`btn-done-compact ${!paperComplete ? 'btn-done-ready' : ''}`}
+                              onClick={(e) => handleComplete(order, e)}
+                              title={
+                                paperComplete
+                                  ? 'Завершить чужую заявку — бумага заполнена'
+                                  : 'Отметить как готовую: владелец заполнит бумагу и завершит'
+                              }
+                            >
+                              Готово
+                            </button>
+                          </div>
                         )}
 
                         <button
@@ -2167,9 +2404,12 @@ export default function App() {
                               <div className="meta-row">
                                 <span className="meta-key">Печатник:</span>
                                 <span className="meta-val">
-                                  {order.printer && PRINTERS_CONFIG[order.printer] ? (
-                                    <span className={`printer-chip ${PRINTERS_CONFIG[order.printer].badgeClass || ''}`}>
-                                      {PRINTERS_CONFIG[order.printer].label}
+                                  {order.printer && printerConfig ? (
+                                    <span
+                                      className="printer-chip"
+                                      style={badgeStyle(printerConfig.color)}
+                                    >
+                                      {printerConfig.label}
                                     </span>
                                   ) : (
                                     '—'
@@ -2180,7 +2420,9 @@ export default function App() {
                                 <span className="meta-key">Статус:</span>
                                 <span className="meta-val">
                                   {statusConfig ? (
-                                    <span className={`status-badge ${statusConfig.badgeClass}`}>{statusConfig.label}</span>
+                                    <span className="status-badge" style={badgeStyle(statusConfig.color)}>
+                                      {statusConfig.label}
+                                    </span>
                                   ) : (
                                     '—'
                                   )}
@@ -2328,6 +2570,45 @@ export default function App() {
                               )}
                             </div>
 
+                            {/* Пометка менеджерской программы: заявку редактировали */}
+                            {order.editMark && (
+                              <div className="edit-mark-block">
+                                <div className="edit-mark-block-title">
+                                  <EditMarkBadge mark={order.editMark} number={order.orderNumber} />
+                                  <span>Изменения от менеджера</span>
+                                </div>
+                                <EditMarkList mark={order.editMark} />
+                              </div>
+                            )}
+
+                            {/* Другой печатник отметил заявку готовой, а бумага не заполнена */}
+                            {readyMark && (
+                              <div className={`ready-banner ${ownerReady ? 'for-owner' : ''}`}>
+                                <AlertTriangle size={16} />
+                                <span>
+                                  {ownerReady
+                                    ? `Заявку отметил как готовую ${readyById}${order.readyAt ? ` (${order.readyAt})` : ''}. ${
+                                        paperComplete
+                                          ? 'Бумага заполнена — можно завершать заявку.'
+                                          : 'Заполните бумагу (F / G / H) и завершите заявку.'
+                                      }`
+                                    : `Заявка отмечена как готовая: ${readyById}${order.readyAt ? `, ${order.readyAt}` : ''}. ${
+                                        paperComplete
+                                          ? 'Бумага заполнена — её можно завершить.'
+                                          : `Ждёт заполнения бумаги владельцем (${printerConfig?.label || order.printer}).`
+                                      }`}
+                                </span>
+                                <button
+                                  type="button"
+                                  className="ready-banner-close"
+                                  title="Снять метку готовности (если нажали случайно)"
+                                  onClick={(e) => handleClearReady(order, e)}
+                                >
+                                  ✕
+                                </button>
+                              </div>
+                            )}
+
                             <div className="details-actions-bar">
                               {order.completed ? (
                                 <span className="actions-note">Заявка завершена</span>
@@ -2366,9 +2647,25 @@ export default function App() {
                                   </button>
                                 </div>
                               ) : (
-                                <span className="actions-note">
-                                  В работе: {printerConfig?.label || order.printer}
-                                </span>
+                                <>
+                                  <button
+                                    className="btn-done-large"
+                                    onClick={(e) => handleComplete(order, e)}
+                                    disabled={!printer}
+                                    title={
+                                      !printer
+                                        ? 'Выберите себя в меню «Печатник»'
+                                        : paperComplete
+                                          ? 'Завершить чужую заявку — бумага заполнена'
+                                          : 'Отметить как готовую: владелец заполнит бумагу и завершит'
+                                    }
+                                  >
+                                    <CheckCircle2 size={16} /> Завершить
+                                  </button>
+                                  <span className="actions-note">
+                                    В работе: {printerConfig?.label || order.printer}
+                                  </span>
+                                </>
                               )}
                               {/* У заказчика часто несколько заявок — выделяем их одним нажатием */}
                               {(() => {
@@ -2453,6 +2750,7 @@ export default function App() {
             onClaim={handleClaim}
             onUnclaim={handleUnclaim}
             onComplete={handleComplete}
+            onClearReady={handleClearReady}
             onOpenFolder={handleOpenFolder}
             onPrint={handlePrintCard}
             onDragStateChange={(dragging) => {
@@ -2473,6 +2771,7 @@ export default function App() {
             onClaim={handleClaim}
             onUnclaim={handleUnclaim}
             onComplete={handleComplete}
+            onClearReady={handleClearReady}
             onOpenFolder={handleOpenFolder}
             onPrint={handlePrintCard}
           />
@@ -2745,6 +3044,16 @@ export default function App() {
           onClose={() => setPrecalcTarget(null)}
         />
       )}
+
+      {/* Настройки: печатники и статусы производства */}
+      {settingsOpen && (
+        <SettingsModal
+          settings={settings}
+          onClose={() => setSettingsOpen(false)}
+          onSave={handleSaveSettings}
+        />
+      )}
     </div>
+    </SettingsContext.Provider>
   );
 }

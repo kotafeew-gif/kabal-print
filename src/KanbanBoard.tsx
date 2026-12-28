@@ -1,13 +1,13 @@
 import React, { Fragment, useEffect, useMemo, useRef, useState } from 'react';
 import {
   NO_STATUS_COLOR,
-  ORDER_STATUSES,
   hexToRgba,
   parseDeadlineMs,
   getDeadlineState,
   orderId,
   type Order,
 } from './orderConfig';
+import { useSettings } from './settings';
 import type { ParsedTz } from './parseTz';
 import { OrderCard, OrderTzModal, orderCardKey } from './OrderCard';
 
@@ -19,6 +19,7 @@ interface KanbanBoardProps {
   onClaim: (order: Order, e: React.MouseEvent) => void;
   onUnclaim: (order: Order, e: React.MouseEvent) => void;
   onComplete: (order: Order, e: React.MouseEvent) => void;
+  onClearReady?: (order: Order, e: React.MouseEvent) => void;
   onOpenFolder: (path: string, e: React.MouseEvent) => void;
   onPrint: (order: Order, e: React.MouseEvent) => void;
   /** Опрос таблицы приостанавливается, пока карточку тащат */
@@ -68,10 +69,12 @@ export default function KanbanBoard({
   onClaim,
   onUnclaim,
   onComplete,
+  onClearReady,
   onOpenFolder,
   onPrint,
   onDragStateChange,
 }: KanbanBoardProps) {
+  const { statuses } = useSettings();
   const [dragKey, setDragKey] = useState<string | null>(null);
   const [hoverColumn, setHoverColumn] = useState<string | null>(null);
   const [openOrder, setOpenOrder] = useState<Order | null>(null);
@@ -94,13 +97,13 @@ export default function KanbanBoard({
     return map;
   }, [activeOrders]);
 
-  // Колонки: шесть статусов производства + «Без статуса» для новых заявок
+  // Колонки: статусы производства из настроек + «Без статуса» для новых заявок
   const columns = useMemo(
     () => [
-      ...ORDER_STATUSES.map((s) => ({ key: s.id, label: s.label, color: s.color, badgeClass: s.badgeClass })),
-      { key: '', label: 'Без статуса', color: NO_STATUS_COLOR, badgeClass: 'status-empty' },
+      ...statuses.map((s) => ({ key: s.id, label: s.label, color: s.color })),
+      { key: '', label: 'Без статуса', color: NO_STATUS_COLOR },
     ],
-    [],
+    [statuses],
   );
 
   const grouped = useMemo(() => {
@@ -260,6 +263,7 @@ export default function KanbanBoard({
                         onOpen={openCard}
                         onClaim={onClaim}
                         onComplete={onComplete}
+                        onClearReady={onClearReady}
                         onOpenFolder={onOpenFolder}
                         onPrint={onPrint}
                       />
@@ -282,6 +286,7 @@ export default function KanbanBoard({
           onClaim={onClaim}
           onUnclaim={onUnclaim}
           onComplete={onComplete}
+          onClearReady={onClearReady}
           onOpenFolder={onOpenFolder}
           onPrint={onPrint}
         />

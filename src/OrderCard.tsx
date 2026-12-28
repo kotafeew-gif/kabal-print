@@ -5,6 +5,7 @@
 import React from 'react';
 import {
   Calendar,
+  AlertTriangle,
   CheckCircle2,
   Copy,
   FolderOpen,
@@ -15,14 +16,14 @@ import {
   X,
 } from 'lucide-react';
 import {
-  ORDER_STATUSES,
-  PRINTERS_CONFIG,
-  STATUS_BY_ID,
   getDeadlineState,
   hexToRgba,
+  isPaperComplete,
   orderId,
   type Order,
 } from './orderConfig';
+import { badgeStyle, useSettings } from './settings';
+import { EditMarkBadge, EditMarkList } from './EditMark';
 import type { ParsedTz } from './parseTz';
 import ModalShell from './Modal';
 
@@ -56,6 +57,7 @@ interface OrderCardProps {
   onOpen: (order: Order) => void;
   onClaim: (order: Order, e: React.MouseEvent) => void;
   onComplete: (order: Order, e: React.MouseEvent) => void;
+  onClearReady?: (order: Order, e: React.MouseEvent) => void;
   onOpenFolder: (path: string, e: React.MouseEvent) => void;
   onPrint: (order: Order, e: React.MouseEvent) => void;
 }
@@ -72,13 +74,18 @@ export function OrderCard({
   onOpen,
   onClaim,
   onComplete,
+  onClearReady,
   onOpenFolder,
   onPrint,
 }: OrderCardProps) {
-  const printerConfig = PRINTERS_CONFIG[order.printer];
-  const statusConfig = order.status ? STATUS_BY_ID[order.status] : undefined;
+  const { getPrinter, getStatus } = useSettings();
+  const printerConfig = getPrinter(order.printer);
+  const statusConfig = getStatus(order.status);
   const deadlineState = getDeadlineState(order.deadline);
   const isMine = Boolean(currentPrinter) && order.printer === currentPrinter;
+  const paperComplete = isPaperComplete(order);
+  const readyMark = Boolean(order.readyBy) && !order.completed;
+  const ownerReady = readyMark && isMine;
 
   // Подкраска как в строке таблицы: фон — цвет печатника, градиент слева — цвет статуса.
   // Одна карточка несёт оба слоя: background-color (печатник) и background-image (статус),
@@ -99,7 +106,7 @@ export function OrderCard({
 
   return (
     <article
-      className={`kanban-card ${dragging ? 'dragging' : ''} ${order.printer ? 'claimed' : 'free'}`}
+      className={`kanban-card ${dragging ? 'dragging' : ''} ${order.printer ? 'claimed' : 'free'} ${ownerReady ? 'owner-ready' : ''}`}
       style={cardStyle}
       draggable={Boolean(draggable)}
       onDragStart={onDragStart ? (e) => onDragStart(e, order) : undefined}
@@ -113,6 +120,7 @@ export function OrderCard({
     >
       <div className="kanban-card-head">
         <span className="kanban-card-num">№ {order.orderNumber}</span>
+        <EditMarkBadge mark={order.editMark} number={order.orderNumber} className="edit-mark-card" />
         {order.manager && <span className="kanban-card-manager">{order.manager}</span>}
       </div>
 
@@ -136,9 +144,35 @@ export function OrderCard({
         {deadlineState === 'overdue' && <span className="kanban-flag overdue">просрочено</span>}
       </div>
 
+      {readyMark && (
+        <div className={`kanban-ready-note ${ownerReady ? 'for-owner' : ''}`}>
+          <AlertTriangle size={12} />
+          <span>
+            {ownerReady
+              ? paperComplete
+                ? 'Готова — можно завершать'
+                : 'Готова — заполни бумагу и заверши'
+              : paperComplete
+                ? 'Готова к завершению'
+                : 'Готова — ждёт бумагу'}
+          </span>
+          {onClearReady && (
+            <button
+              type="button"
+              className="kanban-ready-note-close"
+              title="Снять метку готовности (если нажали случайно)"
+              onClick={(e) => onClearReady(order, e)}
+              onMouseDown={(e) => e.stopPropagation()}
+            >
+              ✕
+            </button>
+          )}
+        </div>
+      )}
+
       <div className="kanban-card-footer">
         {order.printer ? (
-          <span className={`status-badge kanban-printer-chip ${printerConfig?.badgeClass || 'badge-claimed'}`}>
+          <span className="status-badge kanban-printer-chip" style={badgeStyle(printerConfig?.color)}>
             <User size={12} />
             {printerConfig?.label || order.printer}
           </span>
@@ -167,13 +201,28 @@ export function OrderCard({
               className="kanban-claim-btn"
               onClick={(e) => onClaim(order, e)}
               disabled={!currentPrinter}
-              title={currentPrinter ? `Взять заказ на ${PRINTERS_CONFIG[currentPrinter]?.label}` : 'Выберите себя в меню «Печатник»'}
+              title={currentPrinter ? `Взять заказ на ${getPrinter(currentPrinter)?.label}` : 'Выберите себя в меню «Печатник»'}
             >
               Взять
             </button>
           )}
-          {isMine && !order.completed && (
-            <button className="kanban-done-btn" title="Отметить заказ выполненным" onClick={(e) => onComplete(order, e)}>
+          {!order.completed && order.printer && (
+            <button
+              className={`kanban-done-btn ${!isMine && !paperComplete ? 'mark-ready' : ''}`}
+              title={
+                !currentPrinter
+                  ? 'Выберите себя в меню «Печатник»'
+                  : isMine
+                    ? paperComplete
+                      ? 'Завершить заявку'
+                      : 'Заполните бумагу (F / G / H) и завершите заявку'
+                    : paperComplete
+                      ? 'Завершить чужую заявку — бумага заполнена'
+                      : 'Отметить как готовую: владелец заполнит бумагу и завершит'
+              }
+              onClick={(e) => onComplete(order, e)}
+              disabled={!currentPrinter}
+            >
               <CheckCircle2 size={13} />
               Готово
             </button>
@@ -193,6 +242,7 @@ interface OrderTzModalProps {
   onClaim: (order: Order, e: React.MouseEvent) => void;
   onUnclaim: (order: Order, e: React.MouseEvent) => void;
   onComplete: (order: Order, e: React.MouseEvent) => void;
+  onClearReady?: (order: Order, e: React.MouseEvent) => void;
   onOpenFolder: (path: string, e: React.MouseEvent) => void;
   onPrint: (order: Order, e: React.MouseEvent) => void;
 }
@@ -207,13 +257,20 @@ export function OrderTzModal({
   onClaim,
   onUnclaim,
   onComplete,
+  onClearReady,
   onOpenFolder,
   onPrint,
 }: OrderTzModalProps) {
-  const printerConfig = PRINTERS_CONFIG[order.printer];
-  const statusConfig = order.status ? STATUS_BY_ID[order.status] : undefined;
+  const { statuses, getPrinter, getStatus } = useSettings();
+  const printerConfig = getPrinter(order.printer);
+  const statusConfig = getStatus(order.status);
+  const statusInList = !order.status || statuses.some((item) => item.id === order.status);
   const deadlineState = getDeadlineState(order.deadline);
   const isMine = Boolean(currentPrinter) && order.printer === currentPrinter;
+  const paperComplete = isPaperComplete(order);
+  const readyMark = Boolean(order.readyBy) && !order.completed;
+  const ownerReady = readyMark && isMine;
+  const readyById = getPrinter(order.readyBy)?.label || order.readyBy || '';
 
   return (
     <ModalShell className="kanban-modal">
@@ -225,6 +282,9 @@ export function OrderTzModal({
               {order.manager ? ` · менеджер: ${order.manager}` : ''}
               {order.completed ? ' · сдано' : ''}
             </p>
+            {order.editMark && (
+              <EditMarkBadge mark={order.editMark} number={order.orderNumber} className="edit-mark-head" />
+            )}
           </div>
           <button className="btn-modal-close" onClick={onClose} title="Закрыть (Esc)">
             <X size={20} />
@@ -232,27 +292,61 @@ export function OrderTzModal({
         </div>
 
         <div className="modal-body">
+          {readyMark && (
+            <div className={`ready-banner ${ownerReady ? 'for-owner' : ''}`}>
+              <AlertTriangle size={16} />
+              <span>
+                {ownerReady
+                  ? `Заявку отметил как готовую ${readyById}${order.readyAt ? ` (${order.readyAt})` : ''}. ${
+                      paperComplete
+                        ? 'Бумага заполнена — можно завершать заявку.'
+                        : 'Заполните бумагу (F / G / H) и завершите заявку.'
+                    }`
+                  : `Заявка отмечена как готовая: ${readyById}${order.readyAt ? `, ${order.readyAt}` : ''}. ${
+                      paperComplete
+                        ? 'Бумага заполнена — её можно завершить.'
+                        : `Ждёт заполнения бумаги владельцем (${printerConfig?.label || order.printer}).`
+                    }`}
+              </span>
+              {onClearReady && (
+                <button
+                  type="button"
+                  className="ready-banner-close"
+                  title="Снять метку готовности (если нажали случайно)"
+                  onClick={(e) => onClearReady(order, e)}
+                >
+                  ✕
+                </button>
+              )}
+            </div>
+          )}
           <div className="kanban-modal-status-row">
             <label className="kanban-modal-status-label">
               <span>Статус:</span>
               <select
-                className={`status-select ${statusConfig ? statusConfig.badgeClass : 'status-empty'}`}
+                className={`status-select ${statusConfig ? '' : 'status-empty'}`}
+                style={statusConfig ? badgeStyle(statusConfig.color) : undefined}
                 value={order.status || ''}
                 onChange={(e) => onStatusChange(order, e.target.value)}
               >
                 <option value="">— статус —</option>
-                {ORDER_STATUSES.map((item) => (
+                {statuses.map((item) => (
                   <option key={item.id} value={item.id}>
                     {item.label}
                   </option>
                 ))}
+                {!statusInList && order.status && (
+                  <option value={order.status}>
+                    {statusConfig?.label || order.status} (вне списка)
+                  </option>
+                )}
               </select>
             </label>
 
             <span className="kanban-modal-printer">
               <span>Печатник:</span>
               {order.printer ? (
-                <span className={`status-badge ${printerConfig?.badgeClass || 'badge-claimed'}`}>
+                <span className="status-badge" style={badgeStyle(printerConfig?.color)}>
                   <User size={12} />
                   {printerConfig?.label || order.printer}
                 </span>
@@ -305,6 +399,15 @@ export function OrderTzModal({
           )}
           {order.note && <div className="modal-note-box">Примечание: {order.note}</div>}
 
+          {order.editMark && (
+            <div className="edit-mark-block">
+              <div className="edit-mark-block-title">
+                <span>Изменения от менеджера</span>
+              </div>
+              <EditMarkList mark={order.editMark} />
+            </div>
+          )}
+
           <div className="modal-tz-section">
             <h3>ТЗ из ячейки</h3>
             <pre>{order.tz}</pre>
@@ -341,17 +444,32 @@ export function OrderTzModal({
                 disabled={!currentPrinter}
                 title={currentPrinter ? '' : 'Выберите себя в меню «Печатник»'}
               >
-                Взять в работу{currentPrinter ? ` (${PRINTERS_CONFIG[currentPrinter]?.label})` : ''}
+                Взять в работу{currentPrinter ? ` (${getPrinter(currentPrinter)?.label})` : ''}
               </button>
             )}
-            {isMine && !order.completed && (
+            {order.printer && !order.completed && (
               <>
-                <button className="btn-done-large" onClick={(e) => onComplete(order, e)}>
+                <button
+                  className="btn-done-large"
+                  onClick={(e) => onComplete(order, e)}
+                  disabled={!currentPrinter}
+                  title={
+                    !currentPrinter
+                      ? 'Выберите себя в меню «Печатник»'
+                      : paperComplete
+                        ? 'Завершить заявку — бумага заполнена'
+                        : isMine
+                          ? 'Заполните бумагу (F / G / H) и завершите заявку'
+                          : 'Отметить как готовую: владелец заполнит бумагу и завершит'
+                  }
+                >
                   <CheckCircle2 size={15} /> Завершить
                 </button>
-                <button className="btn-unclaim-large" onClick={(e) => onUnclaim(order, e)}>
-                  <Undo2 size={15} /> Отказаться
-                </button>
+                {isMine && (
+                  <button className="btn-unclaim-large" onClick={(e) => onUnclaim(order, e)}>
+                    <Undo2 size={15} /> Отказаться
+                  </button>
+                )}
               </>
             )}
             <button className="btn-secondary" onClick={onClose}>
